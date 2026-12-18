@@ -2,15 +2,25 @@
 
 **中文优先** · [English summary](#english-summary)
 
-DeepSeek Harness 的 GPT 风格「持续模式 / 持续质量模式」插件。它把**模型入口、推理强度与持续开关**整合进同一个原生模型菜单：平时是普通的推理强度滑杆和一个独立的 `∞` 按钮；点下 `∞`，按钮融进轨道，轨道才展开成可以来回拖动的星云水晶管。
+DeepSeek Harness 的持续打磨插件。打开模型菜单中的 `∞`，让 AI 自拟原生 Goal，分阶段执行，检查真实产物，再让独立只读 Agent 复核。审查发现实质问题时自动整改和复验。默认手动开启，可选「允许 AI 自主选择」。
 
-持续模式默认只由你手动开启，也可以按需打开「允许 AI 自主选择」。开启后由 **AI 自己判断任务是否值得持续投入，并亲自撰写原生 Goal**；普通闲聊、澄清和轻度追问不会被逐句变成目标。执行阶段会提高当前会话的推理强度并联动原生智能体团队协作；工作完成后，必须经过**全新的只读独立 reviewer 盲审**，有实质问题时自动进入整改并重新送审，直到证据干净才关闭。
+**1.13.0** 支持插话后接续、定时等待、写后验证提醒和重复工作检测。行为参考 [Codex 长任务指南](https://learn.chatgpt.com/docs/long-running-work)。插件沿用 DSH 的模型、上下文、工具与权限，长任务可能横跨多个原生回合，无法开启 GPT‑6.3 Astra 的模型级持续推理。
+
+点开 `∞` 后，可以直接交代结果、约束和验收办法。
+
+> 把导出功能修到能处理空表、中文和十万行数据。用同一批样本对比修复前后结果，检查最后一行和内存消耗。期间我问进度时先简短回答，再接着做。
+
+> 每两分钟检查一次本地构建日志。成功后核对产物并结束，失败就定位原因，最多等 30 分钟。等待期间不用反复汇报。
 
 ![持续模式开关的四种状态](preview.png)
 
 ## 安装
 
 要求 DeepSeek Harness `0.3.0-rc.2` 或更新版本。插件没有第三方运行时依赖，也没有安装脚本。
+
+在本仓库执行 `npm pack` 可构建本地版。用兼容目标桌面配置的 DSH CLI 执行 `dsh plugin --profile desktop add ./dsh-continuous-mode-1.13.0.tgz` 后重启。已在桌面版 `0.3.0-rc.4` 的原生 Goal、工具和会话服务上做过离线联调，使用模拟模型输出。
+
+以下命令安装 GitHub 上的版本。
 
 ```sh
 dsh plugin add github:KaFuuChino2006/dsh-continuous-mode
@@ -26,7 +36,7 @@ dsh plugin add github:KaFuuChino2006/dsh-continuous-mode
 dsh plugin --profile desktop update dsh-continuous-mode
 ```
 
-Web / CLI 用户把 `desktop` 换成实际使用的 profile 名称，例如 `web`。更新完成后完全退出并重新打开 DSH（Web / CLI 重启对应的 `dsh web` 进程）。只安装主插件即可获得本次界面简化；随 Release 附带的 `dsh-task-reliability-<版本>.tgz` 是配套可靠性补丁的独立打包，不参与主插件的自动更新。
+Web / CLI 用户把 `desktop` 换成实际使用的 profile 名称，例如 `web`。更新完成后完全退出并重新打开 DSH（Web / CLI 重启对应的 `dsh web` 进程）。持续打磨只需要主插件。配套可靠性补丁 `dsh-task-reliability-<版本>.tgz` 单独打包和更新。
 
 如果 GitHub 源的旧版本没有随 `update` 前进，可以先卸载再重新安装：
 
@@ -35,7 +45,7 @@ dsh plugin --profile desktop remove dsh-continuous-mode
 dsh plugin --profile desktop add github:KaFuuChino2006/dsh-continuous-mode
 ```
 
-也可以在 [Releases](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases) 下载指定版本的 `dsh-continuous-mode-<版本>.tgz` 后，用 `dsh plugin --profile desktop add <本地 tgz 路径或下载地址>` 安装。更新后打开模型菜单并开启持续模式：旧版下方的阶段、耗时、审查与配套诊断面板已移除，开启状态下只显示「暂停」或「继续」按钮。
+也可以在 [Releases](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases) 下载指定版本的 `dsh-continuous-mode-<版本>.tgz` 后，用 `dsh plugin --profile desktop add <本地 tgz 路径或下载地址>` 安装。
 
 ## 界面与操作
 
@@ -62,30 +72,28 @@ dsh plugin --profile desktop add github:KaFuuChino2006/dsh-continuous-mode
 - 只有 AI 主动调用 `update_goal` 编辑目标才算真正调整；原生自动轮次不会重建或覆盖目标。
 - 提醒：模型若在持续开启前已经调用过原生 `create_goal`，原生层可能提示该 Goal 已存在；插件会接管现有 Goal，不会替代你修改目标。
 
-### 3. 深度工作阶段
+### 3. 工作、验证和等待
 
-执行阶段把当前会话的推理强度提升到该模型支持的最高档（例如 `max`），不修改全局默认；同时联动 DSH 原生 **智能体团队协作**。系统要求 AI 先建立验收标准，再追根因、覆盖边界、实际修改并立即验证；「能运行」只是检查点，不是完成理由。
+插件只提升当前会话的推理强度，并按原有设置管理原生 Agent Teams。AI 先明确验收条件，检查实际输出，选择值得修正的地方，再复验同一场景。遇到中途提问，先回答，再继续未完成的工作。用户明确取消、暂停或替换任务时，以新指令为准。
 
-### 4. 全新只读独立盲审，而不是同会话自审
+- **写后验证**　当执行者通过 `write`、`edit`、`apply_patch` 等直接写入后申请完成，插件会检查 DSH 的工具调用与结果。如果写入之后没有一次成功返回的读取或检查，首次完成请求会被拦下，提醒在本轮验证。每次写入最多提醒一次，用户禁止检查或工具不可用时应如实说明。命令执行工具返回成功并不能证明测试断言或用户体验达标。
+- **定时等待**　需要监测外部变化且没有其他可做的工作时，根 Agent 可调用 `continuous_mode_rest`，传入 `seconds`（5–86400 秒）和 `condition`（检查对象、动作和停止条件）。原生 Goal 保持活动，暂停自动调度并结束本轮。计时本身不调用模型，唤醒后检查会消耗额度。等待不能超出剩余预算。
+- **提前唤醒**　真人消息可提前唤醒等待中的同一目标。也可以在菜单点「暂停」再点「继续」。手动暂停后发消息不会自动恢复。DSH 进程退出期间无法调度，重新加载原会话后才会检查计时器和目标版本。
 
-工作 Goal 完成后，插件不再让同一个 AI 自己给自己打满分，也不会再启动旧式的「同会话复查 Goal」。正确流程是：
+### 4. 全新上下文的独立复核
 
-1. 插件通过 DSH 原生子 Agent 能力创建一个**全新上下文**的 reviewer，继承主会话的工作目录、模型与预设，但工具被原生 `tools.restrict` 强制限制为只读；写入、执行、委派、修改 Goal 或团队状态等能力都会被禁止。
-2. reviewer 独立检查真实产物，并返回 JSON 裁决和证据。只有 `pass` 且 `evidence` 非空、并且这一轮 reviewer 正常完成，才算通过；只在较早输出里写过 PASS、随后报错或被取消的轮次不算。
-3. `pass` 且期间没有新的用户反馈时，持续模式才关闭并恢复原推理档位与团队状态。
-4. `revise` 会由插件创建一个独立的原生「复核整改」Goal，把问题与证据交给执行阶段修复；整改完成后必须由**新的** reviewer 重新盲审。
-5. `blocked`、无效裁决、reviewer 不可用、创建 reviewer 失败或超时、工具策略缺失，全部按 fail-closed 安全关闭，不会偷偷回退到旧式同会话自审。
-6. 盲审期间你发来的新反馈不会丢：它会被保存并强制转入整改，避免 reviewer 基于旧版本误放行。
-7. 插件不支持原生盲审所需能力时会拒绝开启；旧版持久化记录也会自动强制升级到盲审模式。重启后如果发现已落盘的整改意图缺少草稿，则安全关闭，而不是重审旧成果。
+1. 原生 Goal 完成后，插件等主 Agent 空闲且无排队消息，再开启全新的 reviewer。审查材料包括任务起点的请求、此后的真人补充、验收目标、上一轮整改要点、近期工具名称、已识别的成功编辑路径和执行报告。长文本会截取首尾，自动轮次提示不混入用户要求。
+2. reviewer 继承当前工作目录、模型与预设。插件通过 `tools.restrict` 过滤工具，并用 `tools.guard` 限定仅可执行 `read`、`read_image`、`grep`、`glob`。只暴露 `run_code` 的预设无法提供这样的独立文件检查，插件会拒绝开启，请使用 DSH 标准预设。缺少保护能力、超时或裁决无效时不会按通过处理。
+3. `pass` 要求本轮正常结束、问题列表为空且证据非空。发现执行者调用了已识别的工作区工具时，审查员还必须在给出结论前成功调用过读取文件、图片或搜索内容的工具。只列目录或自称已检查均无法放行。纯文字成果可直接核对回答。工具记录证明检查发生过，证据是否充分仍取决于模型判断。
+4. `revise` 必须给出问题和证据。插件把两者交给新的整改 Goal，保留原目标，完成后重新派独立 reviewer。审查期间补充要求会使旧通过结论失效。目标被替换、删除或在复核中变更版本时，旧审查不能给新目标放行。
+5. `blocked`、复核持续不可用、预算耗尽和重复停滞各有独立停止原因。若重启时已记录整改意图却没有成功创建原生整改目标，插件会停止，避免把旧成果误判为通过。
 
 ### 5. 停止、恢复与隐私
 
-- **手动停止优先**：关闭开关、用户暂停/中止、阻塞、模型报错、Token 上限或异常轮次都会停止后续自动轮次。原生暂停可能终止当前正在运行的轮次。
-- **推理强度恢复**：关闭或最终通过时恢复开启前的档位，包括原来的 `Off` /「关闭思考」。模型本身已是最高档或没有更高档时保持不动。
-- **团队协作归属**：开启持续模式时会把当前根会话的团队协作打开。若原本就是开启状态，关闭后保持开启；只有协作是插件代为打开时才在关闭时恢复为关闭。进行中被手动关掉会被重新开启并记录归属；恢复失败会持久化待恢复记录，稍后重试；重启时尚未加载的会话也会在之后懒加载时补做恢复。
-- **一个暂停按钮**：持续模式开启时，模型菜单只保留一个「暂停」按钮；暂停后按钮变为「继续」，点击即可重新唤醒同一个原生 Goal。关闭持续模式后按钮隐藏，不在界面上显示其他诊断信息或额外操作。
-- **状态接口保持完整**：界面保持简洁，但 `status` 接口仍返回阶段、整改轮次、独立审查结论、证据与失败次数，并附带只读的任务可靠性联动诊断（按 15 秒缓存）。reviewer 的完整草稿和原始输出只留在内存中。
-- **本地状态最小化**：状态保存在 `$DSH_HOME/continuous-mode/state.json`，只保存会话 ID、Goal ID、阶段、自动开启标记、归属与恢复元数据、摘要与必要的原推理档位等，不保存完整对话、原始目标正文或 reviewer 草稿。整改/复核草稿只留在内存中。
+- **预算**　默认 `maxWallMinutes=1440`，从接管目标起计时，含等待和暂停。默认 `maxTotalRounds=1024`，累计原生自动工作轮次，尊重原生 Goal 更小的上限。最后一轮完成仍可复核，耗尽后不再开整改轮。默认最多启动 `maxIterations=48` 次整改，每次复核超时 `reviewTimeoutMinutes=20` 分钟，失败最多尝试 `maxReviewFailures=3` 次。
+- **停滞**　连续两次复核返回相同问题和证据时会提示换方法，第三次仍相同则停止。自动工作轮连续三次只重复相同回复且无实质工具操作，也会暂停目标。收到用户补充会重置重复计数。
+- **控制**　菜单显示当前阶段、整改次数或预计唤醒时间，悬停可看累计轮次。暂停会取消在途 reviewer，继续时重新复核。暂停状态跨重启保留。关闭后恢复插件提升的推理档位与代开的团队协作，菜单显示上次停止原因。详情可通过 `/continuous-mode/api-v2/status?sessionId=…` 查询。
+- **状态**　`$DSH_HOME/continuous-mode/state.json` 保存会话和 Goal 标识、事件位置、阶段、预算、暂停与等待时间、摘要哈希、恢复信息和停止原因，不写入完整对话、审查草稿或证据原文。DSH 宿主会按其自身策略保存原生会话、工具参数、整改目标和 reviewer 会话。
 
 ## 视觉与交互细节
 
@@ -96,23 +104,27 @@ dsh plugin --profile desktop add github:KaFuuChino2006/dsh-continuous-mode
 
 ## 文件
 
-- `index.js` — 服务端：状态账本、原生 Goal 接管、按需自动启用、推理强度提升/恢复、Agent Teams 联动/恢复、失败即关闭的只读盲审门、证据校验、整改重试退避与安全恢复。
+- `index.js` — 服务端的原生 Goal、等待调度、预算、暂停恢复、审查和整改。
+- `evidence.js` — 任务上下文提取、工具结果核对、只读策略、裁决解析和整改目标生成。
 - `client.js` — 浏览器端：原生模型菜单内的一体化强度滑杆、`∞` 开启按钮、Canvas 星云水晶管、实时拖动预览与菜单重复行折叠。
 - `cordis.patch.yml` — DSH bundle 补丁。
 - `preview.png` — 普通档、刚开启、持续工作、独立打磨四种状态预览。
-- `test/` — 盲审门契约回归测试、客户端样式回归测试、完成度结论解析、任务可靠性 Goal 守卫与自动跟踪幂等性回归测试；当前共 41 项。`package.json` 中的版本为 `1.12.0`。
+- `test/` — 调度、审查、客户端交互、可靠性插件与状态恢复的回归测试。
 - `contrib/dsh-task-reliability/` — 配套任务可靠性插件 `dsh-task-reliability@0.4.16` 的 MIT 源码与本地补丁：自动任务严格跟随一个存活的原生 Goal；在插话、完成度校验、重启恢复、停滞唤醒前都会复核 Goal，已完成则结案，已暂停、解除武装、被替换或失联则停止任务且不唤醒，热重载也会收束已唤醒过的陈旧活动任务。完成度校验区分 `pass` / `blocking` / `advisory`，只有阻塞项通过 `agent.steer(...)` 直接插话，可选打磨建议默认静默结案（可在设置关闭「静默可选建议」恢复严格提示）；自动跟踪按 `goalId` 幂等，并修复插件热重载时 `/task-reliability/api` 重复注册。可用 `npm pack ./contrib/dsh-task-reliability` 打包后在 DSH 中安装。
 
 ## 开发检查
 
+使用 Node.js 22 或更新版本。开发依赖 `dsh-shared` 供配套可靠性插件的测试使用。
+
 ```sh
-node --check index.js
-node --test test/*.test.mjs
+npm install --ignore-scripts --no-package-lock
+npm test
+npm pack
 ```
 
 ## English summary
 
-**English** · A Chinese-first, GPT-style persistent quality mode for DeepSeek Harness. The model menu keeps a normal draggable reasoning-strength slider and a separate `∞` button; only clicking `∞` turns it into the animated starfield crystal tube. Persistent mode is manual by default, with an opt-in **AI autonomy** setting. The AI authors its own native goal for substantive work instead of converting every message into one, raises the session's reasoning effort, and links native Agent Teams. Completion must pass a fresh-context, read-only native reviewer with non-empty evidence; revisions create bounded rework goals and require a new review. Missing reviewer capability, errors, malformed verdicts, timeouts, or missing restrictions fail closed. State stores recovery metadata, not full chat or reviewer drafts.
+**English** · Persistent quality mode for DeepSeek Harness. Use ∞ to start a native goal, steer it as work progresses, or let it rest between scheduled checks. The plugin can remind the agent to verify recent edits, monitor repetition and budgets, and require fresh, read-only review of workspace artifacts before accepting a result. Each revision carries findings and evidence into a new goal. Manual pause survives reload. Model capacity, tool access and session storage depend on DSH.
 
 ```sh
 dsh plugin add github:KaFuuChino2006/dsh-continuous-mode

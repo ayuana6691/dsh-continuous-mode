@@ -1053,6 +1053,9 @@ window.__ModuleLoader__.load({
         && (ls?.reason ?? null) === (rs?.reason ?? null)
         && (ls?.at ?? null) === (rs?.at ?? null)
         && left.paused === right.paused
+        && left.restingUntil === right.restingUntil
+        && left.totalRounds === right.totalRounds
+        && left.maxTotalRounds === right.maxTotalRounds
         && JSON.stringify(left.review ?? null) === JSON.stringify(right.review ?? null)
         && JSON.stringify(left.companion ?? null) === JSON.stringify(right.companion ?? null)
         && left.stage === right.stage
@@ -1064,15 +1067,19 @@ window.__ModuleLoader__.load({
 
     const COPY = {
       zh: {
-        off: '持续模式',
-        on: '持续中',
-        audit: '打磨中',
         menuOff: '持续模式',
-        menuWork: '持续',
-        menuAudit: '打磨中',
+        menuWork: '持续工作',
+        menuAudit: '独立复核',
+        menuRework: '第 {n} 次整改',
+        menuPaused: '已暂停',
+        menuResting: '定时等待',
+        menuWaiting: '待命',
         menuSubtitleOff: '让 AI 自主设定目标并持续打磨',
         menuSubtitleWork: '使用额度消耗更快',
-        menuSubtitleAudit: '独立复查 · 继续打磨细节',
+        menuSubtitleAudit: '核对交付结果与验收证据',
+        menuSubtitleRework: '核实反馈、修正并重新验证',
+        menuSubtitlePaused: '点击「继续」恢复持续模式',
+        menuSubtitleResting: '{time} 自动继续',
         menuSubtitleWaiting: '等待 AI 理解任务并设定目标',
         menuSubtitleStrength: '拖动调节强度 · 右侧 ∞ 开启持续',
         menuSubtitleDragging: '松手应用这个推理强度',
@@ -1080,20 +1087,40 @@ window.__ModuleLoader__.load({
         providerDefault: '默认',
         effortOff: '关闭思考',
         triggerWork: '持续',
-        triggerAudit: '打磨',
-        offTitle: '开启持续模式：由 AI 自己理解任务并设定目标，以更高推理档位持续完善，再独立复查打磨。也可以直接拖动开关',
-        onTitle: '持续模式已开启（深度工作）：自动续跑直到工作目标完成，然后继续进入独立复查与打磨阶段。点击可关闭并暂停当前目标',
-        auditTitle: '持续模式已开启（独立复查与打磨）：对已完成的结果继续查漏补缺、修正细节并验证，直到没有值得继续改进的实质问题。点击可关闭并暂停',
-        waitingTitle: '持续模式已开启：等待 AI 理解你的任务并自行设定目标；普通闲聊或局部追问不会自动变成目标',
-        completedTitle: '持续模式已关闭：深度工作与独立复查打磨都已完成，原推理档位已恢复。点击开启后，新消息将开始新一轮持续执行',
-        abortedTitle: '持续模式已关闭：上一轮已中断',
-        pausedTitle: '持续模式已关闭：当前目标已暂停',
+        offTitle: '点击 ∞ 开启持续模式，让 AI 设定目标、持续工作并独立复核',
+        onTitle: '向左拖动 ∞ 或按左方向键退出持续模式',
+        stopReasons: {
+          'verified-pass': '独立复核通过',
+          'goal-complete': '目标已完成',
+          'goal-paused': '目标已暂停',
+          'goal-blocked': '目标受阻',
+          'goal-removed': '目标已删除',
+          'goal-replaced': '目标已替换',
+          'goal-changed': '目标已变化',
+          'time-budget': '已达时长上限',
+          'round-budget': '已达工作轮次上限',
+          'iteration-budget': '已达整改上限，复核未通过',
+          'review-blocked': '独立复核受阻',
+          'review-unavailable': '独立复核不可用',
+          'review-error': '独立复核出错',
+          'rework-create-failed': '未能创建整改目标',
+          'rework-recovery-required': '未能恢复整改，请重新开启',
+          'rest-failed': '定时等待失败',
+          'resume-failed': '未能恢复工作',
+          'budget-pause-failed': '已达上限，未能暂停目标',
+          'agent-error': '智能体出错',
+          'team-enable-failed': '未能启用团队协作',
+          'auto-enable-failed': '自动开启失败',
+          'empty-objective': '缺少目标',
+          aborted: '已中止',
+          interrupted: '执行中断',
+          stalled: '连续多轮无进展',
+        },
+        previousRun: '上次 · {reason}',
         errorTitle: '持续模式已开启，但上次同步遇到问题',
         requestError: '无法连接持续模式服务',
-        rounds: '当前阶段已自动执行 {n} 轮',
-        waiting: '等待新消息',
+        rounds: '累计自动执行 {n} 轮',
         aria: '持续模式',
-        ariaOn: '关闭持续模式',
         ariaOff: '开启持续模式',
         strengthAria: '推理强度。左右拖动或使用方向键调节；点击右侧无穷按钮开启持续模式',
         panelControls: '持续模式控制',
@@ -1101,36 +1128,60 @@ window.__ModuleLoader__.load({
         panelResume: '继续',
       },
       en: {
-        off: 'Continuous',
-        on: 'Continuous on',
-        audit: 'Polish pass',
         menuOff: 'Persistent',
-        menuWork: 'Persistent',
-        menuAudit: 'Polish pass',
+        menuWork: 'Working',
+        menuAudit: 'Reviewing',
+        menuRework: 'Revision {n}',
+        menuPaused: 'Paused',
+        menuResting: 'Resting',
+        menuWaiting: 'Ready',
         menuSubtitleOff: 'Let the assistant set a goal and refine it over multiple rounds',
         menuSubtitleWork: 'Uses quota faster',
-        menuSubtitleAudit: 'Independent review · keep polishing details',
-        menuSubtitleWaiting: 'Waiting for the assistant to define its own goal',
+        menuSubtitleAudit: 'Independent check of the result',
+        menuSubtitleRework: 'Check feedback, fix and retest',
+        menuSubtitlePaused: 'Select Resume to continue',
+        menuSubtitleResting: 'Resumes at {time}',
+        menuSubtitleWaiting: 'Waiting for a new goal',
         menuSubtitleStrength: 'Drag to set effort · ∞ starts Persistent',
         menuSubtitleDragging: 'Release to apply this effort',
         menuSubtitleApplying: 'Applying reasoning effort…',
         providerDefault: 'Default',
         effortOff: 'Off',
         triggerWork: 'Persistent',
-        triggerAudit: 'Polish',
-        offTitle: 'Turn on Persistent mode: the assistant defines its own goal from your task, works deeply at a higher reasoning effort, then runs an independent audit and polish pass. You can also drag the switch directly',
-        onTitle: 'Persistent mode is on (deep work). Automatic rounds continue until the work goal is complete, then a separate audit and refinement phase keeps improving and verifying the result. Click to switch off and pause',
-        auditTitle: 'Persistent mode is on (independent audit and refinement). Keep reviewing, fixing details and verifying the finished result until no substantive improvement remains. Click to switch off and pause',
-        waitingTitle: 'Persistent mode is on. The assistant will understand your task and define a goal itself; casual chat or small follow-ups do not automatically become goals',
-        completedTitle: 'Persistent mode is off because both deep work and the independent refinement audit completed; your previous reasoning setting was restored. Turn it on, then send a new message to start again',
-        abortedTitle: 'Continuous mode is off because the last turn was interrupted',
-        pausedTitle: 'Continuous mode is off because the goal was paused',
+        offTitle: 'Select ∞ to set a goal, work through it and run an independent review',
+        onTitle: 'Drag ∞ left or press the left arrow key to exit Persistent mode',
+        stopReasons: {
+          'verified-pass': 'Review passed',
+          'goal-complete': 'Goal completed',
+          'goal-paused': 'Goal paused',
+          'goal-blocked': 'Goal blocked',
+          'goal-removed': 'Goal removed',
+          'goal-replaced': 'Goal replaced',
+          'goal-changed': 'Goal changed',
+          'time-budget': 'Time limit reached',
+          'round-budget': 'Round limit reached',
+          'iteration-budget': 'Revision limit, no pass',
+          'review-blocked': 'Review blocked',
+          'review-unavailable': 'Review unavailable',
+          'review-error': 'Review failed',
+          'rework-create-failed': 'Could not start revision',
+          'rework-recovery-required': 'Revision lost, restart',
+          'rest-failed': 'Timed wait failed',
+          'resume-failed': 'Could not resume work',
+          'budget-pause-failed': 'Limit hit, pause failed',
+          'agent-error': 'Agent error',
+          'team-enable-failed': 'Team setup failed',
+          'auto-enable-failed': 'Auto-start failed',
+          'empty-objective': 'Goal missing',
+          aborted: 'Aborted',
+          interrupted: 'Interrupted',
+          stalled: 'No further progress',
+        },
+        previousRun: 'Last run · {reason}',
         errorTitle: 'Continuous mode is on, but the last sync failed',
         requestError: 'Cannot reach the continuous mode service',
-        rounds: '{n} automatic rounds in this phase',
-        waiting: 'Waiting for a message',
+        rounds: '{n} automatic rounds in total',
         aria: 'Continuous mode',
-        ariaOn: 'Turn off continuous mode',
         ariaOff: 'Turn on continuous mode',
         strengthAria: 'Reasoning effort. Drag or use arrow keys to adjust; press the infinity button to start Persistent mode',
         panelControls: 'Continuous mode controls',
@@ -1146,6 +1197,43 @@ window.__ModuleLoader__.load({
       return /^zh/i.test(lang) ? COPY.zh : COPY.en
     }
 
+    function activeProgress(state, copy) {
+      if (state.paused) return { title: copy.menuPaused, subtitle: copy.menuSubtitlePaused }
+      if (Number.isFinite(state.restingUntil) && state.restingUntil > 0) {
+        const wake = new Date(state.restingUntil)
+        const time = wake.toLocaleString(copy === COPY.zh ? 'zh-CN' : 'en-US', {
+          ...(wake.toDateString() === new Date().toDateString() ? {} : { month: 'short', day: 'numeric' }),
+          hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+        })
+        return { title: copy.menuResting, subtitle: copy.menuSubtitleResting.replace('{time}', time) }
+      }
+      // A rework goal is created while phase is still "audit". Once adopted,
+      // the service switches back to "work" and only the iteration remains.
+      const revision = state.iteration > 0 ? copy.menuRework.replace('{n}', state.iteration) : ''
+      if (state.stage === 'reworking' || (state.phase === 'work' && revision && !state.waiting)) {
+        return { title: revision || copy.menuWork, subtitle: copy.menuSubtitleRework }
+      }
+      if (state.reviewing || state.phase === 'audit') {
+        return { title: copy.menuAudit, subtitle: revision || copy.menuSubtitleAudit }
+      }
+      if (state.waiting) return { title: copy.menuWaiting, subtitle: copy.menuSubtitleWaiting }
+      return { title: copy.menuWork, subtitle: copy.menuSubtitleWork, marker: copy.triggerWork }
+    }
+
+    // Keep review text and evidence out of the window event and trigger label.
+    function markerState(sessionId, state) {
+      return {
+        sessionId,
+        enabled: state?.enabled === true,
+        phase: state?.phase === 'audit' ? 'audit' : 'work',
+        stage: state?.stage,
+        waiting: state?.waiting,
+        paused: state?.paused,
+        restingUntil: state?.restingUntil,
+        iteration: state?.iteration,
+      }
+    }
+
     function requestUrl(sessionId) {
       return `/continuous-mode/api-v2/status?sessionId=${encodeURIComponent(sessionId)}`
     }
@@ -1156,11 +1244,7 @@ window.__ModuleLoader__.load({
       if (typeof window === 'undefined' || typeof CustomEvent !== 'function') return
       try {
         window.dispatchEvent(new CustomEvent(STATUS_EVENT, {
-          detail: {
-            sessionId,
-            enabled: state?.enabled === true,
-            phase: state?.phase === 'audit' ? 'audit' : 'work',
-          },
+          detail: markerState(sessionId, state),
         }))
       } catch {}
     }
@@ -1193,20 +1277,18 @@ window.__ModuleLoader__.load({
         if (!sessionId) return undefined
         let active = true
         let timer
+        let generation = 0
         const apply = (next) => {
-          if (!active) return
-          setLive(previous => {
-            if (previous && previous.enabled === next.enabled && previous.phase === next.phase) return previous
-            return next
-          })
+          if (!active || next?.sessionId !== sessionId) return
+          const marker = markerState(sessionId, next)
+          setLive(previous => sameState(previous, marker) ? previous : marker)
         }
         const onStatus = (event) => {
           const detail = event?.detail
           if (!detail || detail.sessionId !== sessionId) return
-          apply({
-            enabled: detail.enabled === true,
-            phase: detail.phase === 'audit' ? 'audit' : 'work',
-          })
+          // A menu action supersedes any status poll already in flight.
+          generation += 1
+          apply(detail)
         }
         const poll = async () => {
           if (!active) return
@@ -1214,6 +1296,7 @@ window.__ModuleLoader__.load({
             timer = setTimeout(poll, HIDDEN_POLL_INTERVAL_MS)
             return
           }
+          const started = generation
           try {
             const response = await fetch(requestUrl(sessionId), {
               method: 'GET',
@@ -1221,12 +1304,7 @@ window.__ModuleLoader__.load({
               credentials: 'same-origin',
             })
             const payload = await response.json().catch(() => null)
-            if (response.ok && payload?.ok) {
-              apply({
-                enabled: payload.state?.enabled === true,
-                phase: payload.state?.phase === 'audit' ? 'audit' : 'work',
-              })
-            }
+            if (response.ok && payload?.ok && generation === started) apply(payload.state)
           } catch {
             // The menu control owns detailed error reporting. A stale optional
             // inline marker must never disturb the native model selector.
@@ -1244,12 +1322,15 @@ window.__ModuleLoader__.load({
       }, [sessionId])
 
       const badge = model.badge ? h(ModelBadge, { key: 'badge', badge: model.badge }) : null
-      const marker = live?.enabled
+      const progress = live?.enabled && live.sessionId === sessionId ? activeProgress(live, language()) : null
+      const marker = progress
         ? h('span', {
           key: 'mode',
           className: 'dsh-cm-trigger-mode',
           'data-continuous-phase': live.phase,
-        }, language()[live.phase === 'audit' ? 'triggerAudit' : 'triggerWork'])
+          title: `${progress.title} · ${progress.subtitle}`,
+          role: 'status',
+        }, progress.marker || progress.title)
         : null
       return h('span', { className: 'dsh-cm-model-label' },
         badge,
@@ -1379,7 +1460,8 @@ window.__ModuleLoader__.load({
     function ContinuousChip(props) {
       const sessionId = props.sessionId ?? props.continuousSessionId
       const locked = props.locked === true || props.disabled === true
-      const [state, setState] = useState(null)
+      const [snapshot, setState] = useState(null)
+      const state = snapshot?.sessionId === sessionId ? snapshot : null
       const [pending, setPending] = useState(false)
       const [requestError, setRequestError] = useState('')
       const [pulse, setPulse] = useState(null)
@@ -1489,18 +1571,9 @@ window.__ModuleLoader__.load({
         const previousState = stateRef.current
         // Paint the destination immediately; the native pause/create may take
         // a moment or interrupt the current turn.
-        setState((previous) => ({
-          ...(previous ?? { sessionId, goal: null, lastError: null, lastStop: null }),
-          sessionId,
-          enabled,
-          waiting: enabled,
-          phase: enabled ? 'work' : previous?.phase,
-          lastStop: enabled ? null : previous?.lastStop ?? null,
-        }))
-        broadcastStatus(sessionId, {
-          enabled,
-          phase: enabled ? 'work' : previousState?.phase,
-        })
+        const optimistic = { sessionId, enabled, waiting: enabled, phase: enabled ? 'work' : null }
+        setState(optimistic)
+        broadcastStatus(sessionId, optimistic)
         setPending(true)
         setSettleProgress(enabled ? 1 : null)
         setRequestError('')
@@ -1630,7 +1703,8 @@ window.__ModuleLoader__.load({
       const commitOrdinary = useCallback(async (index) => {
         const choices = choicesRef.current
         const count = choices.length
-        if (count === 0) return false
+        // A provider without effort metadata still needs a way out of ∞.
+        if (count === 0) return stateRef.current?.enabled === true && toggle(false)
         const station = Math.max(0, Math.min(count - 1, index))
         const choice = choices[station]
         const target = ordinaryProgress(station, count)
@@ -1650,7 +1724,6 @@ window.__ModuleLoader__.load({
         const count = choices.length
         const enabledNow = stateRef.current?.enabled === true
         const clamped = Math.max(0, Math.min(1, value))
-        if (count === 0) return
         if (enabledNow) {
           // Keep the infinity state unless the thumb was actually pulled off
           // the end. Tiny pointer jitter while pressing the ∞ thumb must not
@@ -1667,7 +1740,7 @@ window.__ModuleLoader__.load({
       const stepUnified = useCallback((key) => {
         const count = choicesRef.current.length
         const enabledNow = stateRef.current?.enabled === true
-        if (count === 0) return
+        if (count === 0 && !enabledNow) return
         const last = count - 1
         if (key === 'Home') {
           void commitOrdinary(0)
@@ -1820,11 +1893,14 @@ window.__ModuleLoader__.load({
       if (!sessionId) return null
       const copy = language()
       const enabled = state?.enabled === true
-      const goal = state?.goal
-      const rounds = enabled && goal && Number.isFinite(goal.roundsStarted) ? goal.roundsStarted : 0
+      const rounds = state?.totalRounds ?? ((state?.roundsBanked ?? 0) + (state?.goal?.roundsStarted ?? 0))
       const waiting = enabled && state?.waiting === true
       const hasIssue = Boolean(requestError || state?.lastError)
       const stopReason = state?.lastStop?.reason
+      const stopped = !enabled && Object.hasOwn(copy.stopReasons, stopReason)
+        ? copy.previousRun.replace('{reason}', copy.stopReasons[stopReason])
+        : ''
+      const active = enabled ? activeProgress(state, copy) : null
       const phase = enabled ? (state?.phase === 'audit' ? 'audit' : 'work') : 'dormant'
       const restingProgress = enabled
         ? 1
@@ -1836,46 +1912,30 @@ window.__ModuleLoader__.load({
         ? Math.max(0, Math.min(effortCount - 1, Math.round(progress * Math.max(0, effortCount - 1))))
         : 0
 
-      let title
-      if (requestError) title = `${copy.requestError}: ${requestError}`
-      else if (state?.lastError) title = `${copy.errorTitle}: ${state.lastError}`
-      else if (enabled && waiting) title = copy.waitingTitle
-      else if (enabled && state?.phase === 'audit') title = copy.auditTitle
-      else if (enabled) title = copy.onTitle
-      else if (stopReason === 'goal-complete') title = copy.completedTitle
-      else if (stopReason === 'goal-paused') title = copy.pausedTitle
-      else if (stopReason === 'aborted' || stopReason === 'interrupted' || stopReason === 'agent-error') title = copy.abortedTitle
-      else title = copy.offTitle
-      if (enabled && rounds > 0 && !hasIssue) title += `\n${copy.rounds.replace('{n}', String(rounds))}`
+      const title = [
+        requestError && `${copy.requestError} · ${requestError}`,
+        state?.lastError && `${copy.errorTitle} · ${state.lastError}`,
+        active ? `${active.title} · ${active.subtitle}` : stopped,
+        enabled && rounds > 0 && copy.rounds.replace('{n}', state.maxTotalRounds ? `${rounds}/${state.maxTotalRounds}` : rounds),
+        enabled ? copy.onTitle : copy.offTitle,
+      ].filter(Boolean).join('\n')
 
       let headingTitle
       let headingSubtitle
-      if (previewing) {
-        if (previewPersistent) {
-          headingTitle = enabled && phase === 'audit' ? copy.menuAudit : copy.menuWork
-          headingSubtitle = enabled
-            ? (waiting ? copy.menuSubtitleWaiting : phase === 'audit' ? copy.menuSubtitleAudit : copy.menuSubtitleWork)
-            : copy.menuSubtitleWork
-        } else if (effortCount > 0) {
-          headingTitle = effortChoices[previewIndex]?.label ?? copy.menuOff
-          headingSubtitle = dragging ? copy.menuSubtitleDragging : copy.menuSubtitleApplying
-        } else {
-          headingTitle = copy.menuOff
-          headingSubtitle = dragging ? copy.menuSubtitleDragging : copy.menuSubtitleApplying
-        }
-      } else if (enabled) {
-        headingTitle = phase === 'audit' ? copy.menuAudit : copy.menuWork
-        headingSubtitle = waiting ? copy.menuSubtitleWaiting : phase === 'audit' ? copy.menuSubtitleAudit : copy.menuSubtitleWork
-      } else if (effortCount > 0) {
-        headingTitle = effortChoices[activeEffortIndex]?.label ?? copy.menuOff
-        headingSubtitle = copy.menuSubtitleStrength
+      if (previewing && !previewPersistent) {
+        headingTitle = effortChoices[previewIndex]?.label ?? copy.menuOff
+        headingSubtitle = dragging ? copy.menuSubtitleDragging : copy.menuSubtitleApplying
+      } else if (active) {
+        headingTitle = active.title
+        headingSubtitle = active.subtitle
       } else {
-        headingTitle = copy.menuOff
-        headingSubtitle = copy.menuSubtitleOff
+        headingTitle = effortChoices[activeEffortIndex]?.label ?? copy.menuOff
+        headingSubtitle = stopped || (effortCount > 0 ? copy.menuSubtitleStrength : copy.menuSubtitleOff)
       }
+      if (!previewing && hasIssue) headingSubtitle = requestError ? copy.requestError : copy.errorTitle
       const heading = h(
         'span',
-        { key: 'heading', className: 'dsh-continuous-chip__heading' },
+        { key: 'heading', className: 'dsh-continuous-chip__heading', 'aria-live': previewing ? 'off' : 'polite', 'aria-atomic': true },
         h('span', { key: 'title', className: 'dsh-continuous-chip__title' }, headingTitle),
         h('span', { key: 'subtitle', className: 'dsh-continuous-chip__subtitle' }, headingSubtitle),
       )
@@ -1917,14 +1977,14 @@ window.__ModuleLoader__.load({
           type: 'button',
           className: 'dsh-continuous-chip__track',
           role: 'slider',
-          'aria-label': copy.strengthAria,
+          'aria-label': enabled ? copy.onTitle : copy.strengthAria,
           'aria-valuemin': 0,
           'aria-valuemax': Math.max(1, effortCount),
-          'aria-valuenow': enabled ? effortCount : activeEffortIndex,
-          'aria-valuetext': headingTitle,
+          'aria-valuenow': enabled ? Math.max(1, effortCount) : activeEffortIndex,
+          'aria-valuetext': enabled && !previewing ? `${headingTitle} · ${headingSubtitle}` : headingTitle,
           'aria-disabled': pending || locked ? 'true' : undefined,
           'data-continuous-track': 'true',
-          title: copy.strengthAria,
+          title,
           onPointerDown: handlePointerDown,
           onPointerMove: handlePointerMove,
           onPointerUp: (event) => handlePointerEnd(event, false),
@@ -1964,7 +2024,7 @@ window.__ModuleLoader__.load({
           key: 'infinity-button',
           type: 'button',
           className: 'dsh-continuous-chip__infinity-button',
-          title: copy.ariaOff,
+          title,
           'aria-label': copy.ariaOff,
           disabled: pending || locked || enabled,
           tabIndex: enabled ? -1 : 0,

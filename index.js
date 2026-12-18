@@ -2,6 +2,10 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import {
+  isHumanMessageEvent, requestStart, reviewContext, sessionEventsOf, reviewerTurnOutcome,
+  parseReviewVerdict, reworkObjectiveFor, restrictReviewer, pendingVerification, unproductiveReply,
+} from './evidence.js'
 
 let configSchema
 try {
@@ -43,30 +47,14 @@ export const Config = configSchema?.object
   : undefined
 
 const API_PREFIX = '/continuous-mode/api-v2'
-const MAX_GOAL_ROUNDS = 128
 const MAX_BODY_BYTES = 16 * 1024
 const STATE_VERSION = 1
 const COMPANION_PACKAGE = 'dsh-task-reliability'
 const COMPANION_MIN_VERSION = '0.4.15'
 const WORK_PHASE = 'work'
 const AUDIT_PHASE = 'audit'
-const AUDIT_OBJECTIVE_PREFIX = '独立复查与打磨：'
-const REWORK_OBJECTIVE_PREFIX = '复核整改：'
-const REWORK_MARKER = '\n\n【独立复核未通过，整改要求】\n'
 const AUTO_ENABLE_TOOL = 'continuous_mode_enable'
-// Reviewers inherit the parent's tool composition so they can inspect the real
-// artifacts, but the quality gate must never mutate the work it is judging.
-// Deny names are accepted by tools.restrict() even when a deployment does not
-// register that tool, so this also covers optional mutating integrations.
-const REVIEWER_DENIED_TOOLS = Object.freeze([
-  'write', 'edit', 'apply_patch', 'delete_file', 'move_file',
-  'pwsh', 'bash', 'shell', 'terminal', 'cua_run_code',
-  'subagent', 'subagent_fork', 'workflow', 'send_message',
-  'team_task_create', 'team_task_update', 'team_task_delete', 'team_task_reassign',
-  'create_goal', 'update_goal', 'continuous_mode_enable', 'todo_write',
-  'plugin_manager', 'plugin_market', 'skill', 'present',
-  'purge_apply', 'purge_revert', 'schedule_create', 'schedule_edit',
-])
+const REST_TOOL = 'continuous_mode_rest'
 const NATIVE_REVIEW_LIMITS = Object.freeze({
   maxIterations: 48,
   maxWallMinutes: 1440,
@@ -101,155 +89,6 @@ function versionAtLeast(value, minimum) {
     if (have[index] !== need[index]) return have[index] > need[index]
   }
   return true
-}
-
-function rootObjectiveOf(objective) {
-  let text = typeof objective === 'string' ? objective.trim() : ''
-  if (text.startsWith(REWORK_OBJECTIVE_PREFIX)) text = text.slice(REWORK_OBJECTIVE_PREFIX.length).trim()
-  const marker = text.indexOf(REWORK_MARKER)
-  if (marker >= 0) text = text.slice(0, marker).trim()
-  return text
-}
-
-function reworkObjectiveFor(rootObjective, issues, summary) {
-  const root = rootObjectiveOf(rootObjective)
-  const clean = (value, cap) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, cap)
-  const lines = []
-  if (clean(summary, 1200)) lines.push(`复核结论：${clean(summary, 1200)}`)
-  const list = (Array.isArray(issues) ? issues : [])
-    .map((issue) => clean(issue, 1200))
-    .filter(Boolean)
-    .slice(0, 24)
-  for (const issue of list.length ? list : ['复核认为仍有需要继续验证或打磨的细节，请重新对照原目标检查并给出实证。']) {
-    lines.push(`- ${issue}`)
-  }
-  lines.push('', '不要把“已经存在实现或测试通过”直接当作完成。先复现并核验每条意见；修复后重新运行相关检查、观察真实输出，并在完成报告里写明证据。若某条意见不成立，也要给出可复核的反证。')
-  return `${REWORK_OBJECTIVE_PREFIX}${root}${REWORK_MARKER}${lines.join('\n')}`
-}
-
-function isHumanMessageEvent(event) {
-  if (event?.type !== 'user/message') return false
-  const source = event.data?.source ?? event.data?.message?.source
-  return !source?.kind || source.kind === 'user'
-}
-
-function sessionEventsOf(session) {
-  try {
-    const events = session?.snapshotEvents?.() ?? session?.events
-    return Array.isArray(events) ? events : []
-  } catch {
-    return []
-  }
-}
-
-function lastAssistantText(session) {
-  const events = sessionEventsOf(session)
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]
-    if (event?.type !== 'assistant/message') continue
-    const text = textFromContent(event.data?.message?.content)
-    if (text) return text
-  }
-  return ''
-}
-
-function reviewerTurnOutcome(session, startIndex) {
-  const events = sessionEventsOf(session).slice(Math.max(0, startIndex))
-  const endings = events.filter((event) => event?.type === 'turn/end')
-  if (!endings.length) return { ok: false, error: 'reviewer produced no completed turn' }
-  for (const ending of endings) {
-    const reason = ending.data?.reason
-    if (reason?.kind === 'completed') continue
-    const message = reason?.error?.message
-    return {
-      ok: false,
-      error: `reviewer turn ended with ${reason?.kind ?? 'an unknown non-completed state'}${message ? `: ${message}` : ''}`,
-    }
-  }
-  let text = ''
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]
-    if (event?.type !== 'assistant/message') continue
-    text = textFromContent(event.data?.message?.content)
-    if (text) break
-  }
-  return text ? { ok: true, text } : { ok: false, error: 'reviewer produced no final text' }
-}
-
-function latestHumanRequest(session, fallback) {
-  const events = sessionEventsOf(session)
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]
-    if (!isHumanMessageEvent(event)) continue
-    const text = userTextFromEvent(event.data)
-    if (text) return text.slice(0, 6000)
-  }
-  return fallback.slice(0, 6000)
-}
-
-function reviewUserMessage(text) {
-  return {
-    id: `msg-${randomUUID().replace(/-/g, '')}`,
-    role: 'user',
-    content: [{ type: 'text', text }],
-    source: { kind: 'user' },
-  }
-}
-
-function reviewPromptFor(objective, request, report) {
-  const clip = (value, cap) => String(value ?? '').trim().slice(0, cap)
-  return [
-    'You are an independent, fresh-context quality reviewer for a completed work goal.',
-    'You did not take part in the work. Treat the executor report below as an untrusted claim, not evidence. Inspect the real workspace, artifacts, saved rendered output, and logs yourself using only the read-only inspection tools available to you. Editing tools, shell/terminal execution, goal tools, and delegation are denied for this review. Never claim to have run a command or test you could not run; cite the concrete files, screenshots, logs, or outputs you actually inspected.',
-    '',
-    `ORIGINAL USER REQUEST:\n${clip(request, 6000)}`,
-    '',
-    `ACCEPTANCE OBJECTIVE:\n${clip(objective, 6000)}`,
-    '',
-    `EXECUTOR COMPLETION REPORT (UNTRUSTED):\n${clip(report, 8000) || '(No final report text was available. Inspect the artifacts directly.)'}`,
-    '',
-    'Decide whether the objective is genuinely complete to a high user-facing standard. Look for missing requirements, real regressions, unverifiable claims, broken interactions/edges, and material polish gaps. Do not invent busywork, demand scope expansion, or repeat already-proven preferences. If the deliverable is already solid, PASS. If concrete defects or worthwhile gaps remain, REVISE with actionable evidence-backed issues. Use BLOCKED only when an external missing prerequisite prevents verification or progress.',
-    'Your final reply must be ONLY one JSON object, with no Markdown fences or prose:',
-    '{"verdict":"pass"|"revise"|"blocked","summary":"short reason","issues":["each concrete defect or required check"],"evidence":["what you actually inspected or ran"]}',
-    'PASS requires issues to be empty. REVISE requires at least one specific issue. Never claim you inspected something you did not.',
-  ].join('\n')
-}
-
-function parseReviewVerdict(text) {
-  if (typeof text !== 'string') return null
-  let raw = text.trim()
-  if (!raw) return null
-  const fenced = raw.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i)
-  if (fenced) raw = fenced[1].trim()
-  if (!raw.startsWith('{')) {
-    const start = raw.indexOf('{')
-    const end = raw.lastIndexOf('}')
-    if (start < 0 || end <= start) return null
-    raw = raw.slice(start, end + 1)
-  }
-  let value
-  try {
-    value = JSON.parse(raw)
-  } catch {
-    return null
-  }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-  const verdict = typeof value.verdict === 'string' ? value.verdict.trim().toLowerCase() : ''
-  if (!['pass', 'revise', 'blocked'].includes(verdict)) return null
-  const summary = typeof value.summary === 'string' ? value.summary.trim().slice(0, 1600) : ''
-  const issues = Array.isArray(value.issues)
-    ? value.issues
-      .map((item) => typeof item === 'string' ? item.trim() : typeof item?.issue === 'string' ? item.issue.trim() : '')
-      .filter(Boolean)
-      .slice(0, 24)
-      .map((item) => item.slice(0, 1200))
-    : []
-  const evidence = Array.isArray(value.evidence)
-    ? value.evidence.filter((item) => typeof item === 'string' && item.trim()).slice(0, 20).map((item) => item.trim().slice(0, 800))
-    : []
-  if (verdict === 'pass' && (issues.length || !evidence.length)) return null
-  if (verdict === 'revise' && !issues.length) return null
-  return { verdict, summary, issues, evidence }
 }
 
 const AUTO_ENABLE_POLICY = [
@@ -291,6 +130,9 @@ const CONTINUOUS_POLICY = [
   'The user explicitly enabled Persistent quality mode: a quality-first commitment to spend more reasoning and working time getting the details right, not merely to finish quickly. A native DSH goal is active and the built-in goal round driver sends another work round whenever the agent becomes idle. Each round is another work cycle. When you finish, a fresh-context independent reviewer—not your own completion report—decides whether the result is genuinely done.',
   '',
   '- Your objective is the durable outcome you are responsible for fulfilling. Take concrete, useful actions with tools each round instead of merely describing a plan, repeating finished work, or asking the user to say "continue".',
+  '- Keep a compact working checklist of open outcomes, the strongest remaining risk, and the evidence already obtained. Resume the most valuable unfinished item after a side question, steering message or context compaction. Answer a status question briefly and continue in the same turn. Respect a change of scope or an explicit stop immediately.',
+  '- For each improvement, inspect the actual result, pick a measurable weakness, change it and repeat the same check. Compare before/after renders and exercise the interaction for visual work; check representative inputs, failure paths and regressions for code. If the same approach fails twice, change the approach. Preserve the best verified result. Report concrete evidence and outstanding limitations.',
+  '- When the user asks to monitor a condition, use continuous_mode_rest between checks if available. First finish independent work. Specify what to check next, how to react and when to stop. Never rest to simulate effort, bypass a pause or avoid a task you can advance now. Normal permissions apply.',
   '- Work from evidence. Read the relevant implementation and artifacts before changing them, build an explicit acceptance checklist, and check assumptions against the live workspace rather than earlier narration.',
   '- Optimize for depth, not volume. Trace root causes, cover important edge cases and interactions, keep changes focused, verify each meaningful change with real checks, and inspect the resulting behavior and output rather than trusting tool success alone.',
   '- A first working version is only a checkpoint. Before finishing, critically review the whole result, actively look for omissions, weak details, regressions, rough edges and unverified claims, and fix what you find. Keep making progress across rounds while substantive improvements remain.',
@@ -303,23 +145,6 @@ const CONTINUOUS_POLICY = [
   '- The switch is controlled only by the user. Never call update_goal solely to turn persistent mode on or off.',
 ].join('\n')
 
-const AUDIT_POLICY = [
-  '## Persistent quality mode — evidence-driven review and refinement (active)',
-  '',
-  'The execution goal was marked complete. The switch is still ON and has opened this separate native quality goal. Treat that earlier completion as an untrusted claim and run the following closed loop. Do not merely restate the completion report.',
-  '',
-  '1. RECONSTRUCT THE ACCEPTANCE CONTRACT. Recover the original request, constraints, explicit preferences and examples, plus any important implied expectations. Write a compact acceptance checklist whose items can each be proved with concrete evidence. Include, where relevant: correctness and edge cases; interaction and visual hierarchy; alignment, spacing, contrast, typography, overflow and motion; accessibility; consistency with the surrounding product; maintainability and documentation.',
-  '2. INSPECT REAL OUTPUTS FIRST. Read the actual changed artifacts, then run them and inspect the real result: screenshots or renders for visual work, the real interactive flow for UI (including hover, drag, focus, keyboard, reduced-motion and dark/light themes when relevant), actual output samples for data or document work, and fresh exit codes plus the relevant portions of logs for code. Source code, a successful write, or an earlier narrator summary is not proof that the delivered experience is right.',
-  '3. GET AN INDEPENDENT VIEW. When the native `subagent` tool is available, start a genuinely fresh-context reviewer with `subagent` (not `subagent_fork`, which inherits your conclusions). Give it only the original user brief, acceptance criteria, artifact locations and how to run or inspect them; do not tell it what you concluded or where you think it is already good. Ask for a concise list of material defects and polish gaps, each with concrete evidence and a user-impact severity. Verify its findings yourself; discard false positives rather than following them blindly. If no fresh reviewer is available, restart from raw outputs and deliberately argue against your own implementation.',
-  '- USE THE SHARED TEAM BOARD. Persistent mode keeps native Agent Teams ON for this session. Put audit assignments, reviewer findings, fix tasks and re-verification evidence on the shared team task board; use fresh-context subagents for independent checks where available, and make the lead verify each finding before changing code. If a team tool is unavailable, keep the same evidence loop directly.',
-  '4. MAKE COMPARISONS AND RANK FINDINGS. For aesthetic or interaction work, compare at least two concrete candidates or before/after variants using the actual rendered result against the acceptance checklist rather than imagination. Rank findings: P0 broken/incorrect or misleading; P1 materially affects the core task, comprehension, usability, accessibility or requested fidelity; P2 worthwhile polish that clearly improves the experience; P3 speculation or subjective nitpick. Fix every P0/P1 and worthwhile P2. Explain or drop weak findings instead of churning files.',
-  '5. FIX, THEN RE-VERIFY THE SAME EVIDENCE. After each meaningful change, rerun the affected checks and inspect the new screenshot, interaction, output or log. Update the checklist and keep evidence for the final report. A passing unit test does not prove visual or interaction quality; a passing happy path does not prove edge cases. Check regressions in adjacent behavior and keep changes focused.',
-  '6. STOP ON EVIDENCE, NOT EXHAUSTION. Use another native goal round whenever a material issue or credible unverified risk remains. Complete this audit goal only when every checklist item is backed by fresh evidence, all material findings are fixed and re-verified, and no substantial improvement remains worth the user\'s time. If the work already meets the bar, prove that with concrete fresh evidence and finish without busywork. Completing the audit ends this persistent-mode session and restores settings automatically.',
-  '- If a concrete blocker prevents useful progress, report it accurately. Do not claim visual inspection from tests alone or success from an unread screenshot or log.',
-  '- New user messages during the audit are feedback and acceptance criteria. Incorporate them without abandoning the review for every sentence. If the user clearly requests a different substantive outcome that needs real new work, during a direct human turn use update_goal action "edit" to rewrite the objective in your own words; the plugin will treat that as active work and open a fresh audit after it. Never rewrite merely to echo wording or record minor feedback.',
-  '- Only the user controls the switch; never call update_goal merely to change its state.',
-].join('\n')
-
 const REVIEW_GATE_POLICY = [
   '## Persistent quality mode — independent verification in progress',
   '',
@@ -328,6 +153,17 @@ const REVIEW_GATE_POLICY = [
   '- A PASS verdict ends Persistent quality mode. A REVISE verdict creates a new rework goal and returns the concrete findings to you for evidence-backed fixes and re-verification.',
   '- Any new user message is a binding constraint. It marks this review snapshot stale, so even a PASS cannot end the mode until the new request has been incorporated and checked.',
 ].join('\n')
+
+function busy(agent) {
+  return (agent.status != null && agent.status !== 'idle')
+    || Boolean(agent.inbox?.nextTurn?.length || agent.inbox?.nextStep?.length)
+}
+
+function totalRounds(rec, goal) {
+  const current = goal && goal.id === rec.goalId && rec.lastBankedGoalId !== goal.id
+    ? goal.roundsStarted ?? 0 : 0
+  return (rec.roundsBanked ?? 0) + current
+}
 
 const EFFORT_RANK = new Map([
   ['off', 0],
@@ -356,20 +192,6 @@ function errorText(error) {
   return String(error)
 }
 
-function textFromContent(content) {
-  if (typeof content === 'string') return content.trim()
-  if (!Array.isArray(content)) return ''
-  return content
-    .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
-    .map((block) => block.text)
-    .join('\n')
-    .trim()
-}
-
-function userTextFromEvent(data) {
-  return textFromContent(data?.content) || textFromContent(data?.message?.content)
-}
-
 function validateSessionId(value) {
   if (typeof value !== 'string' || value.trim().length === 0 || value.length > 512) {
     throw new HttpError(400, 'sessionId must be a non-empty string')
@@ -387,13 +209,6 @@ function summary(goal) {
     roundsStarted: goal.roundsStarted,
     maxGoalRounds: goal.maxGoalRounds,
   }
-}
-
-function auditObjectiveFor(objective) {
-  const text = typeof objective === 'string' ? objective.trim() : ''
-  if (!text) return ''
-  if (text.startsWith(AUDIT_OBJECTIVE_PREFIX)) return text
-  return `${AUDIT_OBJECTIVE_PREFIX}${text}`
 }
 
 function writeJson(response, status, value) {
@@ -474,6 +289,7 @@ export class ContinuousModeService {
     this.reviewRuns = new Map()
     this.reviewTasks = new Set()
     this.retryTimers = new Map()
+    this.wakeTimers = new Map()
     const profileName = process.env.DSH_PROFILE || 'desktop'
     this.companionDir = options.companionDir
       ?? process.env.DSH_PROFILE_DIR
@@ -511,6 +327,7 @@ export class ContinuousModeService {
       .then(() => {
         if (this.disposed) return
         this.registerPrompt()
+        this.registerWorkTools()
         this.syncAutoEnableTool()
         this.reconcileAll()
       })
@@ -518,6 +335,13 @@ export class ContinuousModeService {
     this.offFns.push(
       this.ctx.on('goal/changed', (payload) => this.whenReady(() => this.onGoalChanged(payload))),
       this.ctx.on('agent/created', (payload) => this.whenReady(() => this.onAgentCreated(payload))),
+      this.ctx.on('agent/disposed', ({ agent }) => this.whenReady(() => {
+        const rec = this.records.get(agent.id)
+        const live = this.agents.get(agent.id)
+        if (!rec || (live && live !== agent && this.reviewRuns.get(agent.id)?.owner !== agent)) return
+        this.cancelReview(agent.id)
+        if (!live || live === agent) this.clearWake(agent.id)
+      })),
       this.ctx.on('agent/status', (payload) => this.whenReady(() => this.onAgentStatus(payload))),
       this.ctx.on('agent/error', (payload) => this.whenReady(() => this.onAgentError(payload))),
       this.ctx.on('session/event', (session, event) => this.whenReady(() => this.onSessionEvent(session, event))),
@@ -559,13 +383,18 @@ export class ContinuousModeService {
       order: this.systemPrompt.getSectionOrder('TOOL_GOAL') + 1,
       retirement: 'The continuous-mode policy is no longer active.',
       text: (context) => {
-        const agent = context?.agent
+        const agent = context?.agent ?? context?.scope
         if (this.isDelegatedAgent(agent)) return ''
         const id = agent?.id
         const rec = id ? this.records.get(id) : undefined
         if (!rec) return id && this.autoEnable && this.autoToolRegistered && !this.suppressed.has(id) ? AUTO_ENABLE_POLICY : ''
-        if (rec.phase === AUDIT_PHASE) return rec.reviewMode === true ? REVIEW_GATE_POLICY : AUDIT_POLICY
-        return rec.goalId === undefined ? SETUP_POLICY : CONTINUOUS_POLICY
+        if (rec.suspended) return 'Persistent work is paused by the user. Do not resume or create goals.'
+        if (rec.phase === AUDIT_PHASE) return REVIEW_GATE_POLICY
+        if (rec.goalId === undefined) return SETUP_POLICY
+        if (rec.repeatedReplies >= 2) {
+          return CONTINUOUS_POLICY + '\nTwo automatic rounds repeated the same response without acting. Change approach now. Inspect new evidence, complete verified work, report a concrete blocker, or use continuous_mode_rest for an actual wait. A third identical empty cycle will stop automatic work.'
+        }
+        return CONTINUOUS_POLICY
       },
     })
   }
@@ -575,6 +404,57 @@ export class ContinuousModeService {
     if (!header) return false
     if (header.origin === 'subagent') return true
     return Number.isFinite(header.delegationDepth) && header.delegationDepth > 0
+  }
+
+  registerWorkTools() {
+    if (this.tools?.guard) {
+      this.offFns.push(this.tools.guard(exec => {
+        const { agent, name, arguments: args } = exec
+        if (name !== 'update_goal' && name !== 'create_goal') return
+        const rec = this.records.get(agent?.id)
+        if (!rec) return
+        if (rec.suspended) return 'Persistent work is paused by the user.'
+        if (rec.phase === AUDIT_PHASE) return 'Wait for the independent review. Do not create or change a goal.'
+        if (name !== 'update_goal' || args?.action !== 'complete' || args.goal_id !== rec.goalId) return
+        // Redirect an early completion in the current model turn. Give the
+        // executor one reminder per write, allowing explicit no-test requests.
+        const write = pendingVerification(agent.session, rec.requestSeq)
+        if (!write || rec.remindedWrite === write.seq) return
+        rec.remindedWrite = write.seq
+        return 'No successful inspection or check followed the latest ' + write.name + '. Verify the actual result against the request now, fix material gaps, then complete. If checks are prohibited or impossible, report that limitation explicitly.'
+      }))
+    }
+    if (typeof this.goals.disarm !== 'function') return
+    const tool = {
+      name: REST_TOOL,
+      description: 'For an active Persistent goal that requires waiting for an external condition. End this turn and resume the same goal after the delay or earlier user input. Only when no independent work remains. Call alone.',
+      host: 'independent',
+      parameters: {
+        type: 'object', additionalProperties: false, required: ['seconds', 'condition'],
+        properties: {
+          seconds: { type: 'integer', minimum: 5, maximum: 86400 },
+          condition: { type: 'string', minLength: 1, maxLength: 1000, description: 'What to check on wake, action to take, and stopping condition.' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: false, required: ['wakeAt'], properties: { wakeAt: { type: 'number' } } },
+        render: (args, result) => [{ type: 'text', text: `Resume by ${new Date(result.wakeAt).toISOString()}. Recheck: ${args.condition}` }],
+      },
+      execute: (args, exec) => this.rest(args, exec),
+    }
+    if (typeof this.tools?.include === 'function') {
+      const visible = agent => {
+        if (!agent) return true
+        const rec = this.records.get(agent.id)
+        return rec?.phase === WORK_PHASE && !rec.suspended && !this.isDelegatedAgent(agent)
+      }
+      this.offFns.push(this.tools.include({
+        get: (name, agent) => name === REST_TOOL && visible(agent) ? tool : undefined,
+        getAll: agent => visible(agent) ? [tool] : [],
+      }))
+    } else if (this.tools?.register) {
+      this.offFns.push(this.tools.register(tool))
+    }
   }
 
   registerTool() {
@@ -686,6 +566,18 @@ export class ContinuousModeService {
       const rec = { phase: saved.phase === AUDIT_PHASE ? AUDIT_PHASE : WORK_PHASE }
       if (typeof saved.goalId === 'string' && saved.goalId) rec.goalId = saved.goalId
       if (saved.automatic === true) rec.automatic = true
+      if (saved.suspended === true) rec.suspended = true
+      if (saved.reviewDirty === true) rec.reviewDirty = true
+      if (Number.isSafeInteger(saved.reviewRevision)) rec.reviewRevision = saved.reviewRevision
+      if (Number.isSafeInteger(saved.requestSeq) && saved.requestSeq >= 0) rec.requestSeq = saved.requestSeq
+      if (!rec.suspended && saved.restingUntil > 0 && Number.isSafeInteger(saved.restingUntil)) {
+        rec.restingUntil = saved.restingUntil
+        rec.restRevision = saved.restRevision
+      }
+      if (/^[0-9a-f]{32}$/.test(saved.findingDigest)) {
+        rec.findingDigest = saved.findingDigest
+        rec.repeatCount = boundedInteger(saved.repeatCount, 1, 1, 3)
+      }
       if (saved.teamRestore === true) rec.teamRestore = true
       // Every enabled session now uses the independent-review gate. Upgrade
       // records written by older builds instead of letting them fall back to
@@ -754,6 +646,18 @@ export class ContinuousModeService {
       if (rec.goalId) saved.goalId = rec.goalId
       if (rec.phase === AUDIT_PHASE) saved.phase = AUDIT_PHASE
       if (rec.automatic) saved.automatic = true
+      if (rec.suspended) saved.suspended = true
+      if (rec.reviewDirty) saved.reviewDirty = true
+      if (rec.reviewRevision != null) saved.reviewRevision = rec.reviewRevision
+      if (rec.requestSeq != null) saved.requestSeq = rec.requestSeq
+      if (rec.restingUntil) {
+        saved.restingUntil = rec.restingUntil
+        saved.restRevision = rec.restRevision
+      }
+      if (rec.findingDigest) {
+        saved.findingDigest = rec.findingDigest
+        saved.repeatCount = rec.repeatCount
+      }
       if (rec.teamRestore) saved.teamRestore = true
       if (rec.reviewMode) saved.reviewMode = true
       if (rec.iteration) saved.iteration = rec.iteration
@@ -793,19 +697,157 @@ export class ContinuousModeService {
   }
 
   supportsBlindReview() {
-    return typeof this.agents?.create === 'function'
+    return typeof this.agents?.create === 'function' && typeof this.tools?.guard === 'function'
+  }
+
+  programOnly(agent) {
+    const entries = this.tools?.getAll?.(agent)
+    return entries?.length === 1 && entries[0].name === 'run_code'
+  }
+
+  canRun(agent, rec) {
+    return !this.disposed && !rec.suspended && this.records.get(agent.id) === rec && this.agents.get(agent.id) === agent
+  }
+
+  timeLeft(rec) {
+    return (rec.startedAt ?? Date.now()) + this.reviewLimits.maxWallMinutes * 60000 - Date.now()
+  }
+
+  clearWake(sessionId) {
+    clearTimeout(this.wakeTimers.get(sessionId))
+    this.wakeTimers.delete(sessionId)
+  }
+
+  scheduleWake(agent, rec) {
+    this.clearWake(agent.id)
+    if (!this.canRun(agent, rec) || !rec.goalId) return
+    const delay = Math.min(this.timeLeft(rec), (rec.restingUntil ?? Infinity) - Date.now(), 2147483647)
+    const timer = setTimeout(() => {
+      this.wakeTimers.delete(agent.id)
+      if (this.canRun(agent, rec)) void this.enqueueReconcile(agent)
+    }, Math.max(1, delay))
+    timer.unref?.()
+    this.wakeTimers.set(agent.id, timer)
+  }
+
+  async rest(args, exec) {
+    const agent = exec?.agent
+    const rec = this.records.get(agent?.id)
+    if (!rec || !this.canRun(agent, rec) || rec.phase !== WORK_PHASE || this.isDelegatedAgent(agent)
+      || rec.restingUntil || exec.signal?.aborted || typeof exec.concludeTurn !== 'function') {
+      throw new Error('Rest requires a running root Persistent goal')
+    }
+    const { seconds, condition } = args ?? {}
+    if (!Number.isInteger(seconds) || seconds < 5 || seconds > 86400
+      || typeof condition !== 'string' || !condition.trim() || condition.length > 1000) {
+      throw new Error('Specify a delay of 5–86400 seconds and a condition to recheck')
+    }
+    const goal = this.goals.get(agent)
+    if (!goal || goal.id !== rec.goalId || goal.phase !== 'active' || goal.activation !== 'armed'
+      || goal.roundsStarted >= goal.maxGoalRounds || totalRounds(rec, goal) >= this.reviewLimits.maxTotalRounds
+      || seconds * 1000 >= this.timeLeft(rec)) {
+      throw new Error('The goal cannot resume within the remaining budget')
+    }
+    // Disarm, never pause: native pause can cancel the executing model turn.
+    // DSH keeps the condition in the tool history, not in our state file.
+    const wakeAt = Date.now() + seconds * 1000
+    rec.restingUntil = wakeAt
+    try {
+      this.goals.disarm(agent)
+      const live = this.goals.get(agent)
+      if (live?.id !== goal.id || live.activation !== 'disarmed') throw new Error('Could not disarm automatic rounds')
+      rec.restRevision = live.revision
+      await this.persist()
+    } catch (error) {
+      if (this.canRun(agent, rec)) {
+        this.pauseManagedGoal(agent, rec)
+        this.stopRecord(agent, agent.id, 'rest-failed', errorText(error))
+        this.queueSave()
+      }
+      throw error
+    }
+    if (!this.canRun(agent, rec) || rec.restingUntil !== wakeAt) throw new Error('Rest was interrupted')
+    this.scheduleWake(agent, rec)
+    exec.concludeTurn()
+    return { wakeAt }
+  }
+
+  async stopAutomaticWork(agent, rec, goal, reason) {
+    this.clearWake(agent.id)
+    if (goal.phase === 'active') {
+      // Disarm before the driver's idle callback can reserve another round.
+      // Let an already running turn wrap up instead of aborting it.
+      try {
+        if (goal.activation === 'armed') this.goals.disarm?.(agent)
+        if (agent.status === 'running') return
+        const live = this.goals.get(agent)
+        if (live?.id === rec.goalId && live.phase === 'active') {
+          rec.adjusting = true
+          await this.goals.pause(agent, { id: live.id, revision: live.revision })
+        }
+      } catch (error) {
+        reason = 'budget-pause-failed'
+        this.setRecordError(agent.id, error)
+      } finally {
+        delete rec.adjusting
+      }
+    }
+    if (this.canRun(agent, rec)) await this.stopAfterReview(agent, rec, reason, rec.lastError)
+  }
+
+  async continueWork(agent, rec, goal) {
+    if (rec.restingUntil) {
+      if (goal.phase !== 'active' || goal.revision !== rec.restRevision || goal.activation !== 'disarmed') {
+        this.stopRecord(agent, agent.id, 'goal-changed')
+        this.queueSave()
+        return
+      }
+      if (Date.now() < rec.restingUntil) return
+      delete rec.restingUntil
+      delete rec.restRevision
+      this.scheduleWake(agent, rec)
+    }
+    const resume = rec.resumeRequested
+    delete rec.resumeRequested
+    if (goal.phase === 'blocked' || (goal.phase === 'paused' && !resume)) {
+      this.suppressAutomatic(agent.id)
+      this.stopRecord(agent, agent.id, 'goal-' + goal.phase)
+      this.queueSave()
+      return
+    }
+    if (goal.activation === 'armed') return
+    if (goal.roundsStarted >= goal.maxGoalRounds) {
+      await this.stopAutomaticWork(agent, rec, goal, 'round-budget')
+      return
+    }
+    rec.adjusting = true
+    try {
+      await this.goals.resume(agent, { id: goal.id, revision: goal.revision })
+      if (!this.canRun(agent, rec)) {
+        await this.pauseGoalQuietly(agent, goal.id)
+        return
+      }
+      delete rec.lastError
+      this.queueSave()
+    } catch (error) {
+      if (this.canRun(agent, rec)) await this.stopAfterReview(agent, rec, 'resume-failed', errorText(error))
+    } finally {
+      delete rec.adjusting
+    }
   }
 
   cancelReview(sessionId) {
+    const rec = this.records.get(sessionId)
+    if (rec) {
+      rec.reviewing = false
+      if (rec.stage === 'reviewing') delete rec.stage
+    }
     const run = this.reviewRuns.get(sessionId)
     if (run) {
       run.cancelled = true
+      run.controller?.abort()
       run.wake?.()
       this.reviewRuns.delete(sessionId)
-      try {
-        const disposed = run.handle?.dispose?.()
-        if (disposed && typeof disposed.catch === 'function') disposed.catch(() => {})
-      } catch {}
     }
     const timer = this.retryTimers.get(sessionId)
     if (timer) {
@@ -836,7 +878,7 @@ export class ContinuousModeService {
     } catch {}
   }
 
-  async waitForReviewer(agent, objective, run) {
+  async waitForReviewer(agent, rec, goal, run) {
     if (!this.supportsBlindReview()) throw new Error('native agent factory is unavailable')
     const sessionId = `quality-review-${randomUUID().replace(/-/g, '').slice(0, 20)}`
     const model = typeof agent?.model?.current === 'function' ? agent.model.current() : undefined
@@ -850,8 +892,9 @@ export class ContinuousModeService {
     try {
       composedPreset = this.ctx?.get?.('agentPresets')?.composedPreset?.(agent.ctx)
     } catch {}
+    const cwd = this.ctx.get?.('workingDirectory')?.get?.(agent.session) ?? header.cwd
     const meta = {
-      ...(typeof header.cwd === 'string' && header.cwd ? { cwd: header.cwd } : {}),
+      ...(typeof cwd === 'string' && cwd ? { cwd } : {}),
       ...(typeof composedPreset === 'string' && composedPreset ? { agentPreset: composedPreset } : {}),
       parentSession: agent.id,
       origin: 'subagent',
@@ -860,6 +903,7 @@ export class ContinuousModeService {
     let timer
     let handle
     let createPromise
+    run.controller = new AbortController()
     try {
       const cancelled = new Promise((resolve) => { run.wake = resolve })
       const timeout = new Promise((_, reject) => {
@@ -867,45 +911,44 @@ export class ContinuousModeService {
       })
       createPromise = Promise.resolve().then(() => this.agents.create({
         sessionId,
+        signal: run.controller.signal,
         meta,
         agentOptions,
-        setup: async (childCtx) => {
+        setup: async (childCtx, childAgent) => {
           const presets = childCtx?.get?.('agentPresets')
           if (typeof presets?.composeFrom === 'function') {
             await presets.composeFrom(childCtx, agent.ctx)
           }
           const tools = childCtx?.tools ?? childCtx?.get?.('tools')
-          if (typeof tools?.restrict !== 'function') {
-            throw new Error('reviewer tool restriction is unavailable')
-          }
-          // Inherited read tools stay usable. All mutating, executing and
-          // delegation tools are denied before the reviewer can take a turn.
-          tools.restrict({ deny: [...REVIEWER_DENIED_TOOLS] })
+          restrictReviewer(tools, childAgent)
+          run.restricted = true
         },
       }))
       handle = await Promise.race([createPromise, timeout, cancelled])
       if (run.cancelled || this.disposed) {
-        if (handle) {
-          try { await handle.dispose?.() } catch {}
-        } else {
+        if (!handle) {
           createPromise.then((late) => late?.dispose?.()).catch(() => {})
         }
         return null
       }
+      if (!run.restricted) throw new Error('reviewer setup did not run')
       run.handle = handle
-      const report = lastAssistantText(agent.session)
-      const request = latestHumanRequest(agent.session, objective)
-      const prompt = reviewPromptFor(objective, request, report)
+      const { prompt, workspace } = reviewContext(agent.session, rec.requestSeq, goal.objective)
       const startIndex = sessionEventsOf(handle.agent.session).length
       const idle = Promise.resolve()
-        .then(() => handle.agent.followup(reviewUserMessage(prompt)))
+        .then(() => handle.agent.followup({
+          id: `msg-${randomUUID().replace(/-/g, '')}`,
+          role: 'user', content: [{ type: 'text', text: prompt }], source: { kind: 'user' },
+        }))
         .then(() => handle.agent.whenIdle())
       await Promise.race([idle, timeout, cancelled])
       if (run.cancelled || this.disposed) return null
       const outcome = reviewerTurnOutcome(handle.agent.session, startIndex)
-      if (!outcome.ok) throw new Error(outcome.error)
       const verdict = parseReviewVerdict(outcome.text)
       if (!verdict) throw new Error('reviewer returned no valid JSON verdict')
+      if (workspace && verdict.verdict === 'pass' && !outcome.inspected) {
+        throw new Error('reviewer passed workspace work without a successful independent inspection')
+      }
       return verdict
     } catch (error) {
       // agents.create() does not accept our cancellation signal. If deadline,
@@ -917,6 +960,8 @@ export class ContinuousModeService {
       throw error
     } finally {
       if (timer) clearTimeout(timer)
+      run.controller.abort()
+      run.restricted = false
       run.wake = undefined
       run.handle = undefined
       if (handle) {
@@ -936,13 +981,29 @@ export class ContinuousModeService {
   }
 
   async applyBlindVerdict(agent, rec, goal, verdict, run) {
-    if (run.cancelled || this.disposed || this.records.get(agent.id) !== rec) return
+    if (run.cancelled || !this.canRun(agent, rec)) return
+    const live = this.goals.get(agent)
+    if (!live || live.id !== goal.id || live.phase !== 'complete' || live.revision !== goal.revision) {
+      const reason = !live ? 'goal-removed' : live.id !== goal.id ? 'goal-replaced' : 'goal-changed'
+      this.suppressAutomatic(agent.id)
+      await this.stopAfterReview(agent, rec, reason)
+      return
+    }
+    if (busy(agent)) {
+      rec.reviewing = false
+      delete rec.stage
+      return // The next idle edge will inspect the new snapshot.
+    }
+    if (this.timeLeft(rec) <= 0) {
+      await this.stopAfterReview(agent, rec, 'time-budget')
+      return
+    }
     const verdictName = verdict.verdict
-    if (verdictName === 'blocked') {
+    const dirty = rec.reviewDirty === true
+    if (verdictName === 'blocked' && !dirty) {
       await this.stopAfterReview(agent, rec, 'review-blocked', verdict.summary || '独立复核报告了阻塞条件。')
       return
     }
-    const dirty = rec.reviewDirty === true
     if (verdictName === 'pass' && !dirty) {
       this.stopRecord(agent, agent.id, 'verified-pass', verdict.summary || 'Independent reviewer passed the completed work.')
       await this.persist().catch(() => {})
@@ -960,9 +1021,18 @@ export class ContinuousModeService {
       await this.stopAfterReview(agent, rec, 'iteration-budget', `已达到 ${this.reviewLimits.maxIterations} 次整改上限；最后一次独立复核仍未通过：${verdict.summary || issues[0]}`)
       return
     }
-    const elapsedMs = Date.now() - (rec.startedAt ?? Date.now())
-    if (elapsedMs >= this.reviewLimits.maxWallMinutes * 60 * 1000) {
-      await this.stopAfterReview(agent, rec, 'time-budget', `已达到 ${this.reviewLimits.maxWallMinutes} 分钟累计时长上限；最后一次独立复核仍未通过：${verdict.summary || issues[0]}`)
+    if (totalRounds(rec, live) >= this.reviewLimits.maxTotalRounds) {
+      await this.stopAfterReview(agent, rec, 'round-budget')
+      return
+    }
+    // Compare observations, not the reviewer's prose summary. New feedback
+    // starts a new comparison even if the earlier issue was repeated.
+    const normalize = items => items.map(s => s.toLowerCase().replace(/\s+/g, ' ').trim()).sort()
+    const digest = dirty ? undefined : objectiveDigest(JSON.stringify([normalize(issues), normalize(verdict.evidence)]))
+    rec.repeatCount = digest && digest === rec.findingDigest ? rec.repeatCount + 1 : 1
+    rec.findingDigest = digest
+    if (rec.repeatCount >= 3) {
+      await this.stopAfterReview(agent, rec, 'stalled', '连续三次复核报告相同问题和证据，已停止重复整改。')
       return
     }
 
@@ -971,7 +1041,7 @@ export class ContinuousModeService {
     rec.reviewDirty = false
     rec.stage = 'reworking'
     const draft = {
-      objective: reworkObjectiveFor(goal.objective, issues, verdict.summary),
+      objective: reworkObjectiveFor(goal.objective, issues, dirty ? '' : verdict.summary, verdict.evidence, rec.repeatCount > 1),
       issues,
       summary: verdict.summary,
     }
@@ -992,7 +1062,7 @@ export class ContinuousModeService {
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         if (run.cancelled || this.disposed || this.records.get(sessionId) !== rec) return
         try {
-          const verdict = await this.waitForReviewer(agent, rootObjectiveOf(goal.objective), run)
+          const verdict = await this.waitForReviewer(agent, rec, goal, run)
           if (!verdict || run.cancelled || this.disposed || this.records.get(sessionId) !== rec) return
           delete rec.lastError
           rec.lastReview = {
@@ -1013,6 +1083,7 @@ export class ContinuousModeService {
         } catch (error) {
           lastError = errorText(error)
           if (run.cancelled || this.disposed || this.records.get(sessionId) !== rec) return
+          if (run.settled) throw error
           this.logger.warn?.(`[continuous-mode] ${sessionId}: independent review attempt ${attempt}/${maxAttempts} failed: ${lastError}`)
           rec.lastReview = {
             outcome: 'unavailable',
@@ -1058,13 +1129,18 @@ export class ContinuousModeService {
   }
 
   launchBlindReview(agent, rec, goal) {
-    if (this.reviewRuns.has(agent.id) || rec.reviewing || this.disposed) return
-    const run = { cancelled: false, settled: false, handle: undefined }
+    if (this.reviewRuns.has(agent.id) || rec.reviewing || !this.canRun(agent, rec) || busy(agent)) return
+    if (this.programOnly(agent)) {
+      this.stopRecord(agent, agent.id, 'review-unavailable', '当前预设仅支持 run_code，无法进行只读复核。请改用标准预设。')
+      this.queueSave()
+      return
+    }
+    const run = { owner: agent, cancelled: false, settled: false, handle: undefined }
     this.reviewRuns.set(agent.id, run)
     rec.reviewing = true
     rec.stage = 'reviewing'
     rec.reviewStartedAt = Date.now()
-    const task = this.runBlindReview(agent, rec, goal, run)
+    const task = this.runBlindReview(agent, rec, { ...goal }, run)
     run.promise = task
     this.reviewTasks.add(task)
     task.catch(() => {}).finally(() => {
@@ -1076,7 +1152,7 @@ export class ContinuousModeService {
   async createReworkGoal(agent, rec) {
     const sessionId = agent.id
     const draft = rec.reworkDraft
-    if (!draft || this.disposed || this.records.get(sessionId) !== rec) return
+    if (!draft || !this.canRun(agent, rec) || busy(agent)) return
     rec.reworkCreating = true
     rec.stage = 'reworking'
     rec.reviewing = false
@@ -1087,7 +1163,7 @@ export class ContinuousModeService {
       try {
         created = await this.goals.create(agent, {
           objective: draft.objective,
-          maxGoalRounds: MAX_GOAL_ROUNDS,
+          maxGoalRounds: this.reviewLimits.maxTotalRounds - rec.roundsBanked,
         })
       } finally {
         delete rec.adjusting
@@ -1099,29 +1175,23 @@ export class ContinuousModeService {
       }
       rec.goalId = created.id
       rec.phase = WORK_PHASE
+      delete rec.reviewDirty
+      delete rec.reviewRevision
       delete rec.reviewing
       delete rec.stage
       delete rec.reworkDraft
       delete rec.reworkDigest
       delete rec.reworkAttempts
       delete rec.lastError
-      let live = this.goals.get(agent) ?? created
-      await this.persist().catch((error) => this.setRecordError(sessionId, error))
-      if (this.disposed || this.records.get(sessionId) !== rec) return
-      if (!(live.phase === 'active' && live.activation === 'armed')) {
-        rec.adjusting = true
-        try {
-          live = await this.goals.resume(agent, { id: live.id, revision: live.revision })
-        } finally {
-          delete rec.adjusting
-        }
-      }
-      if (this.disposed || this.records.get(sessionId) !== rec) {
-        await this.pauseGoalQuietly(agent, live?.id ?? created.id)
+      const live = this.goals.get(agent)
+      if (!live || live.id !== created.id) {
+        this.stopRecord(agent, sessionId, live ? 'goal-replaced' : 'goal-removed')
+        this.queueSave()
         return
       }
-      delete rec.lastError
+      if (rec.suspended) await this.pauseGoalQuietly(agent, created.id)
       await this.persist().catch((error) => this.setRecordError(sessionId, error))
+      if (this.canRun(agent, rec)) void this.enqueueReconcile(agent)
     } catch (error) {
       if (this.disposed || this.records.get(sessionId) !== rec) return
       rec.reworkAttempts = (rec.reworkAttempts ?? 0) + 1
@@ -1143,15 +1213,17 @@ export class ContinuousModeService {
 
   async handleNativeWorkComplete(agent, rec, goal) {
     const sessionId = agent.id
-    if (this.disposed || this.records.get(sessionId) !== rec) return
+    if (!this.canRun(agent, rec)) return
     rec.reviewMode = true
     if (!rec.startedAt) rec.startedAt = Date.now()
     rec.phase = AUDIT_PHASE
+    rec.reviewRevision = goal.revision
     const rounds = Number.isFinite(goal.roundsStarted) && goal.roundsStarted > 0 ? Math.floor(goal.roundsStarted) : 0
     if (rec.lastBankedGoalId !== goal.id) {
       rec.roundsBanked = (rec.roundsBanked ?? 0) + rounds
       rec.lastBankedGoalId = goal.id
     }
+    if (busy(agent)) return
     if (rec.reworkDraft) {
       if (rec.reworkCreating) return
       await this.createReworkGoal(agent, rec)
@@ -1159,17 +1231,6 @@ export class ContinuousModeService {
     }
     if (rec.reviewing || this.reviewRuns.has(sessionId)) return
 
-    const elapsedMs = Date.now() - rec.startedAt
-    if (elapsedMs >= this.reviewLimits.maxWallMinutes * 60 * 1000) {
-      this.stopRecord(agent, sessionId, 'time-budget', `已达到 ${this.reviewLimits.maxWallMinutes} 分钟累计时长上限，停止开启新的工作轮次。`)
-      await this.persist().catch(() => {})
-      return
-    }
-    if ((rec.roundsBanked ?? 0) >= this.reviewLimits.maxTotalRounds) {
-      this.stopRecord(agent, sessionId, 'round-budget', `累计自动工作轮次已达到 ${this.reviewLimits.maxTotalRounds} 轮上限。`)
-      await this.persist().catch(() => {})
-      return
-    }
     delete rec.lastError
     await this.persist().catch((error) => this.setRecordError(sessionId, error))
     if (this.disposed || this.records.get(sessionId) !== rec) return
@@ -1366,6 +1427,7 @@ export class ContinuousModeService {
     const rec = this.records.get(sessionId)
     if (!rec) return false
     this.cancelReview(sessionId)
+    this.clearWake(sessionId)
     this.restoreReasoning(agent, rec)
     if (rec.teamRestore) this.pendingTeamRestores.add(sessionId)
     const stopped = this.disableRecord(sessionId, reason, detail)
@@ -1410,39 +1472,43 @@ export class ContinuousModeService {
     if (!rec) return
     if (rec.adjusting) return
     const goal = this.goals.get(agent)
-    if (!goal) return
+    if (!goal || (rec.goalId && rec.goalId !== goal.id)) {
+      if (!rec.goalId) return
+      if (goal && rec.reworkDigest === objectiveDigest(goal.objective)) {
+        this.enqueueReconcile(agent)
+        return
+      }
+      this.suppressAutomatic(agent.id)
+      this.stopRecord(agent, agent.id, goal ? 'goal-replaced' : 'goal-removed')
+      this.queueSave()
+      return
+    }
     if (rec.goalId === undefined) {
       // The model owns goal creation. An explicit ON only arms the plugin;
       // the assistant creates its own native goal during a direct human turn.
       if (goal.phase === 'complete') return
       rec.goalId = goal.id
+      rec.requestSeq = requestStart(agent.session, goal.id)
+      rec.startedAt = Date.now()
+      this.scheduleWake(agent, rec)
       if (rec.phase === AUDIT_PHASE) rec.phase = WORK_PHASE
       delete rec.auditDigest
       delete rec.lastError
       this.queueSave()
     } else {
-      if (rec.goalId !== goal.id) return
-      if (rec.phase === AUDIT_PHASE && change?.operation === 'edit' && goal.phase !== 'complete') {
-        // A direct human turn may ask the model to edit the objective. New
-        // work means the audit is superseded and a fresh audit follows later.
-        rec.phase = WORK_PHASE
+      if (rec.phase === AUDIT_PHASE && change?.operation === 'edit') {
+        this.stopRecord(agent, agent.id, 'goal-changed')
         this.queueSave()
+        return
       }
     }
     if (goal.phase === 'complete') {
-      if (rec.reviewMode === true || rec.reviewing || this.reviewRuns.has(agent.id)) {
-        // Native completion is only a checkpoint now. The fresh-context
-        // reviewer, not the working agent's own "done" signal, owns the exit.
-        this.enqueueReconcile(agent)
-        return
-      }
-      if (rec.phase !== AUDIT_PHASE) {
-        // Work completion opens a fresh, clearly named refinement goal.
-        this.enqueueReconcile(agent)
-        return
-      }
-      this.stopRecord(agent, agent.id, 'goal-complete')
+      rec.phase = AUDIT_PHASE
+      rec.reviewRevision = goal.revision
       this.queueSave()
+      delete rec.restingUntil
+      delete rec.restRevision
+      this.enqueueReconcile(agent)
       return
     }
     if (goal.phase === 'paused' && rec.suspended) {
@@ -1454,7 +1520,8 @@ export class ContinuousModeService {
       // A native pause/block is an intentional stop. Do not silently auto-enable
       // this session again on a later request unless the user turns it on.
       this.suppressAutomatic(agent.id)
-      this.stopRecord(agent, agent.id, `goal-${goal.phase}`)
+      const exhausted = goal.blockedReason?.code === 'round-limit'
+      this.stopRecord(agent, agent.id, exhausted ? 'round-budget' : `goal-${goal.phase}`)
       this.queueSave()
       return
     }
@@ -1467,7 +1534,9 @@ export class ContinuousModeService {
 
   onAgentCreated(payload) {
     const agent = payload?.agent
-    if (!agent) return
+    if (!agent || this.agents.get(agent.id) !== agent) return
+    const previous = this.reviewRuns.get(agent.id)
+    if (previous && previous.owner !== agent) this.cancelReview(agent.id)
     if (!this.records.has(agent.id)) {
       // A lazy-loaded session can be the only owner of a durable Team restore
       // after the switch already turned OFF. Re-attach the retry as soon as it
@@ -1517,14 +1586,27 @@ export class ContinuousModeService {
     const sessionId = session?.id
     const rec = sessionId && this.records.get(sessionId)
     if (!rec || !event) return
-    if (
-      isHumanMessageEvent(event)
-      && (rec.phase === AUDIT_PHASE || rec.reviewing === true || rec.stage === 'reworking')
-    ) {
-      // The reviewer may be reading a snapshot from before this message was
-      // appended. Keep its verdict useful, but never let a stale PASS end the
-      // user's newly changed request. The rework prompt receives this notice.
-      rec.reviewDirty = true
+    if (event.type === 'user/message' && event.data?.source?.kind === 'goal'
+      && event.data.source.goalId === rec.goalId && event.data.source.round > 0) {
+      rec.roundStartSeq = event.seq
+    }
+    if (isHumanMessageEvent(event)) {
+      const agent = this.agents.get(sessionId)
+      if (agent?.session !== session) return
+      delete rec.findingDigest
+      delete rec.repeatCount
+      delete rec.roundStartSeq
+      delete rec.replyDigest
+      delete rec.repeatedReplies
+      delete rec.stalled
+      if (rec.restingUntil) {
+        rec.restingUntil = Date.now()
+        this.enqueueReconcile(agent)
+      }
+      if (rec.phase === AUDIT_PHASE || rec.reviewing || (rec.goalId && this.goals.get(agent)?.phase === 'complete')) {
+        rec.reviewDirty = true
+        this.queueSave()
+      }
     }
     if (event.type === 'team/mode') {
       // Teamwork is part of Persistent mode. If the native control is turned
@@ -1538,6 +1620,24 @@ export class ContinuousModeService {
     }
     if (event.type === 'turn/end') {
       const kind = event.data?.reason?.kind
+      if (rec.suspended && kind === 'aborted') return
+      if (kind === 'completed' && rec.goalId && !rec.suspended) {
+        const agent = this.agents.get(sessionId)
+        const goal = agent && this.goals.get(agent)
+        if (rec.roundStartSeq != null) {
+          const reply = unproductiveReply(session, rec.roundStartSeq)
+          delete rec.roundStartSeq
+          const digest = reply == null ? null : objectiveDigest(reply)
+          rec.repeatedReplies = !digest ? 0 : digest === rec.replyDigest ? rec.repeatedReplies + 1 : 1
+          rec.replyDigest = digest
+          rec.stalled = rec.repeatedReplies >= 3
+        }
+        if (goal?.id === rec.goalId && goal.phase === 'active' && goal.activation === 'armed'
+          && (rec.stalled || this.timeLeft(rec) <= 0 || totalRounds(rec, goal) >= this.reviewLimits.maxTotalRounds)) {
+          this.goals.disarm?.(agent)
+          this.enqueueReconcile(agent)
+        }
+      }
       if (kind && kind !== 'completed') {
         // User aborts, model errors, token limits, blocked and interrupted
         // turns all stop automatic continuation. Native pause/complete also
@@ -1587,11 +1687,11 @@ export class ContinuousModeService {
     if (this.disposed) return
     const sessionId = agent.id
     const rec = this.records.get(sessionId)
-    if (!rec || rec.suspended) return
+    if (!rec || !this.canRun(agent, rec)) return
     await this.ensureTeam(agent, rec)
-    if (this.disposed || this.records.get(sessionId) !== rec) return
+    if (!this.canRun(agent, rec)) return
     await this.applyReasoningBoost(agent, rec)
-    if (this.disposed || this.records.get(sessionId) !== rec) return
+    if (!this.canRun(agent, rec)) return
 
     let goal = this.goals.get(agent)
     if (
@@ -1605,6 +1705,8 @@ export class ContinuousModeService {
       // Adopt it only by the exact digest of the objective we authored.
       rec.goalId = goal.id
       rec.phase = WORK_PHASE
+      delete rec.reviewRevision
+      delete rec.reviewDirty
       delete rec.reworkDigest
       delete rec.reworkDraft
       delete rec.stage
@@ -1630,25 +1732,14 @@ export class ContinuousModeService {
       return
     }
 
-    const pendingAudit = rec.phase === AUDIT_PHASE && rec.goalId === undefined
-    if (pendingAudit && goal) {
-      if (typeof rec.auditDigest === 'string' && objectiveDigest(goal.objective) === rec.auditDigest) {
-        // Our audit goal was created, but the response/id was not committed.
-        // Adopt it by exact objective instead of leaving the phase unresolved.
+    if (rec.phase === AUDIT_PHASE && rec.goalId === undefined) {
+      if (goal && rec.auditDigest === objectiveDigest(goal.objective)) {
         rec.goalId = goal.id
         delete rec.auditDigest
-        delete rec.lastError
-        await this.persist().catch((error) => this.setRecordError(sessionId, error))
-        if (this.disposed || this.records.get(sessionId) !== rec) return
-      } else if (goal.phase !== 'complete') {
-        // A different non-complete goal appeared while preparing the audit: it
-        // is new execution work, not the audit goal. Return to work phase.
-        rec.phase = WORK_PHASE
-        rec.goalId = goal.id
-        delete rec.auditDigest
-        delete rec.lastError
-        await this.persist().catch((error) => this.setRecordError(sessionId, error))
-        if (this.disposed || this.records.get(sessionId) !== rec) return
+      } else {
+        this.stopRecord(agent, sessionId, 'goal-changed')
+        this.queueSave()
+        return
       }
     }
     if (rec.reworkDigest && !rec.reworkDraft) {
@@ -1660,7 +1751,7 @@ export class ContinuousModeService {
       }
       return
     }
-    if (rec.goalId === undefined && !pendingAudit) {
+    if (rec.goalId === undefined) {
       if (!goal || goal.phase === 'complete') {
         // Explicit ON arms the switch, but the assistant authors the goal.
         // Until it does, do not infer one from each human sentence.
@@ -1671,122 +1762,49 @@ export class ContinuousModeService {
       // Adopt a non-complete native goal the assistant created while the
       // switch was waiting.
       rec.goalId = goal.id
+      rec.requestSeq = requestStart(agent.session, goal.id)
+      rec.startedAt = Date.now()
       if (rec.phase === AUDIT_PHASE) rec.phase = WORK_PHASE
       delete rec.lastError
       await this.persist().catch((error) => this.setRecordError(sessionId, error))
       if (this.disposed || this.records.get(sessionId) !== rec) return
     }
 
-    if (goal && goal.phase === 'complete') {
-      if (rec.goalId === goal.id && rec.reviewMode === true) {
-        await this.handleNativeWorkComplete(agent, rec, goal)
-        return
-      }
-      if (rec.phase === AUDIT_PHASE) {
-        if (rec.goalId === goal.id) {
-          if (this.stopRecord(agent, sessionId, 'goal-complete')) {
-            await this.persist().catch(() => {})
-          }
-          return
-        }
-        if (rec.goalId !== undefined) return
-        // No audit goal id yet: this is the completed work goal whose audit
-        // creation was interrupted. Its objective below lets us retry safely.
-      } else if (rec.goalId !== goal.id) {
-        return
-      }
-
-      // Work is complete, but the switch stays ON. Open a clearly prefixed
-      // independent audit/refinement goal to continue the same session's
-      // quality pass. Only completion of this fresh goal turns the mode off.
-      const auditObjective = auditObjectiveFor(goal.objective)
-      if (!auditObjective) {
-        if (this.stopRecord(agent, sessionId, 'empty-objective')) await this.persist().catch(() => {})
-        return
-      }
-      // Persist only a digest while creation is in flight. If the process dies
-      // after native Goal.create succeeds, an incoming refinement goal with
-      // this digest is adopted; the objective text never enters plugin state.
-      rec.auditDigest = objectiveDigest(auditObjective)
-      rec.phase = AUDIT_PHASE
-      delete rec.goalId
-      delete rec.lastError
-      await this.persist().catch((error) => this.setRecordError(sessionId, error))
-      if (this.disposed || this.records.get(sessionId) !== rec) return
-
-      let audit
-      rec.adjusting = true
-      try {
-        audit = await this.goals.create(agent, {
-          objective: auditObjective,
-          maxGoalRounds: MAX_GOAL_ROUNDS,
-        })
-      } finally {
-        delete rec.adjusting
-      }
-      if (!audit) throw new Error('native Goal.create returned no goal')
-      if (this.disposed) return
-      const current = this.records.get(sessionId)
-      if (current !== rec) {
-        // The user switched OFF while create() was in flight. Undo our audit
-        // goal without touching a goal someone else may have created since.
-        try {
-          const g = this.goals.get(agent)
-          if (g && g.id === audit.id && g.phase === 'active') {
-            await this.goals.pause(agent, { id: g.id, revision: g.revision })
-          }
-        } catch {}
-        return
-      }
-      current.goalId = audit.id
-      delete current.auditDigest
-      delete current.lastError
-      await this.persist().catch((error) => this.setRecordError(sessionId, error))
+    if (!this.canRun(agent, rec)) return
+    goal = this.goals.get(agent)
+    if (!goal || goal.id !== rec.goalId) {
+      this.stopRecord(agent, sessionId, goal ? 'goal-replaced' : 'goal-removed')
+      this.queueSave()
       return
     }
-
-    if (rec.goalId === undefined) rec.goalId = goal.id
-    let patch = {}
-    if (Number.isFinite(goal.maxGoalRounds) && Number.isFinite(goal.roundsStarted) && goal.roundsStarted >= goal.maxGoalRounds) {
-      patch.maxGoalRounds = Math.max(goal.maxGoalRounds, goal.roundsStarted) + MAX_GOAL_ROUNDS
+    rec.requestSeq ??= requestStart(agent.session, goal.id)
+    if (rec.reviewRevision != null && rec.reviewRevision !== goal.revision) {
+      this.stopRecord(agent, sessionId, 'goal-changed')
+      this.queueSave()
+      return
     }
-    // goal/changed fires synchronously inside edit/resume. Our own edits and
-    // deliberate resume of a paused goal must not be mistaken for a user
-    // pause or a native-driver block event.
-    rec.adjusting = true
-    try {
-      if (Object.keys(patch).length) {
-        goal = await this.goals.edit(agent, { id: goal.id, revision: goal.revision }, patch)
-        if (this.disposed || !this.records.has(sessionId)) return
-      }
-      if (!(goal.phase === 'active' && goal.activation === 'armed')) {
-        await this.goals.resume(agent, { id: goal.id, revision: goal.revision })
-        if (this.disposed) return
-        if (!this.records.has(sessionId)) {
-          // Toggled OFF while resume() was in flight.
-          try {
-            const g = this.goals.get(agent)
-            if (g && g.id === goal.id && g.phase === 'active') {
-              await this.goals.pause(agent, { id: g.id, revision: g.revision })
-            }
-          } catch {}
-          this.restoreReasoning(agent, rec)
-          return
-        }
-      }
-    } finally {
-      delete rec.adjusting
+    let stopReason
+    if (this.timeLeft(rec) <= 0) stopReason = 'time-budget'
+    else if (goal.phase === 'active' && rec.stalled) stopReason = 'stalled'
+    else if (goal.phase === 'active' && totalRounds(rec, goal) >= this.reviewLimits.maxTotalRounds) stopReason = 'round-budget'
+    if (stopReason) {
+      await this.stopAutomaticWork(agent, rec, goal, stopReason)
+      return
     }
-    delete rec.lastError
-    await this.persist().catch((error) => this.setRecordError(sessionId, error))
+    this.scheduleWake(agent, rec)
+    if (goal.phase === 'complete') {
+      if (rec.goalId === goal.id) await this.handleNativeWorkComplete(agent, rec, goal)
+      return
+    }
+    await this.continueWork(agent, rec, goal)
   }
 
   async status(sessionId) {
     await this.ready
+    const companion = await this.inspectCompanion()
     const rec = this.records.get(sessionId)
     const agent = this.agents.get(sessionId)
     const goal = agent ? this.goals.get(agent) : undefined
-    const companion = await this.inspectCompanion()
     const stop = rec ? null : this.lastStops.get(sessionId) ?? null
     const reviewing = Boolean(rec?.reviewing)
     const waiting = Boolean(
@@ -1799,12 +1817,14 @@ export class ContinuousModeService {
       enabled: Boolean(rec),
       waiting,
       paused: rec?.suspended === true,
+      restingUntil: rec?.restingUntil ?? null,
       phase: rec?.phase ?? null,
       reviewing,
       stage: rec?.stage ?? null,
       iteration: rec?.iteration ?? 0,
       maxIterations: rec?.reviewMode ? this.reviewLimits.maxIterations : null,
       roundsBanked: rec?.roundsBanked ?? 0,
+      totalRounds: rec ? totalRounds(rec, goal) : 0,
       maxTotalRounds: rec?.reviewMode ? this.reviewLimits.maxTotalRounds : null,
       elapsedMs: rec?.startedAt ? Math.max(0, Date.now() - rec.startedAt) : 0,
       maxWallMinutes: rec?.reviewMode ? this.reviewLimits.maxWallMinutes : null,
@@ -1892,6 +1912,10 @@ export class ContinuousModeService {
     if (action === 'pause') {
       if (rec.suspended) return this.status(sessionId)
       rec.suspended = true
+      this.cancelReview(sessionId)
+      this.clearWake(sessionId)
+      delete rec.restingUntil
+      delete rec.restRevision
       let goal
       try {
         goal = agent ? this.goals.get(agent) : undefined
@@ -1905,13 +1929,17 @@ export class ContinuousModeService {
         }
       } catch (error) {
         rec.suspended = false
+        if (agent) void this.enqueueReconcile(agent)
         throw new HttpError(500, `could not pause managed goal: ${errorText(error)}`)
       }
       await this.persist().catch((error) => this.setRecordError(sessionId, error))
       return this.status(sessionId)
     }
     if (action === 'resume') {
-      if (!rec.suspended) return this.status(sessionId)
+      if (!rec.suspended && !rec.restingUntil) return this.status(sessionId)
+      if (!agent) throw new HttpError(404, 'session is not active')
+      if (rec.suspended && this.goals.get(agent)?.phase === 'paused') rec.resumeRequested = true
+      if (rec.restingUntil) rec.restingUntil = Date.now()
       rec.suspended = false
       delete rec.lastError
       await this.persist().catch((error) => this.setRecordError(sessionId, error))
@@ -1952,6 +1980,10 @@ export class ContinuousModeService {
     }
 
     const existing = this.records.get(sessionId)
+    if (existing?.suspended || existing?.restingUntil || existing?.phase === AUDIT_PHASE
+      || (existing?.goalId && this.goals.get(agent)?.phase === 'complete')) {
+      throw new HttpError(409, 'Cannot automatically replace paused, resting or reviewing work')
+    }
     if (existing?.goalId !== undefined) {
       const goal = this.goals.get(agent)
       if (goal && goal.id === existing.goalId && goal.phase !== 'complete') {
@@ -1987,22 +2019,27 @@ export class ContinuousModeService {
         try {
           goal = await this.goals.create(agent, {
             objective,
-            maxGoalRounds: MAX_GOAL_ROUNDS,
+            maxGoalRounds: this.reviewLimits.maxTotalRounds,
           })
         } finally {
           delete rec.adjusting
         }
         if (!goal) throw new Error('native Goal.create returned no goal')
-        if (this.disposed || this.records.get(sessionId) !== rec) {
+        if (!this.canRun(agent, rec)) {
           try {
             const live = this.goals.get(agent)
             if (live && live.id === goal.id && live.phase === 'active') {
               await this.goals.pause(agent, { id: live.id, revision: live.revision })
             }
           } catch {}
-          throw new HttpError(409, 'Persistent mode was switched OFF before its goal could be armed')
+          if (rec.suspended && this.records.get(sessionId) === rec) {
+            rec.goalId = goal.id
+            this.queueSave()
+          }
+          throw new HttpError(409, 'Persistent mode stopped before its goal could be armed')
         }
         rec.goalId = goal.id
+        rec.requestSeq = requestStart(agent.session, goal.id)
         delete rec.lastError
         await this.persist()
         created = true
@@ -2017,7 +2054,7 @@ export class ContinuousModeService {
         created,
       }
     } catch (error) {
-      if (startedHere && this.records.get(sessionId) === rec) {
+      if (startedHere && this.canRun(agent, rec)) {
         this.stopRecord(agent, sessionId, 'auto-enable-failed')
         await this.persist().catch(() => {})
       }
@@ -2035,6 +2072,9 @@ export class ContinuousModeService {
       if (!this.supportsBlindReview()) {
         throw new HttpError(503, 'native independent reviewer is unavailable; persistent mode was not enabled')
       }
+      if (this.programOnly(agent)) {
+        throw new HttpError(409, '当前预设只暴露 run_code，无法独立只读复核。请切换到 DSH 标准预设。')
+      }
       if (origin === 'auto' && (!this.autoEnable || this.isDelegatedAgent(agent) || this.suppressed.has(sessionId))) {
         throw new HttpError(409, 'automatic enabling is not allowed in this session')
       }
@@ -2045,6 +2085,9 @@ export class ContinuousModeService {
       if (!rec) {
         rec = { phase: WORK_PHASE, reviewMode: true, startedAt: Date.now(), iteration: 0, roundsBanked: 0 }
         if (origin === 'auto') rec.automatic = true
+        // An explicit toggle back on can resume the goal paused by OFF.
+        // Rehydration and automatic activation never carry this authority.
+        if (origin === 'manual' && this.goals.get(agent)?.phase === 'paused') rec.resumeRequested = true
         this.records.set(sessionId, rec)
         changed = true
       }
@@ -2060,7 +2103,7 @@ export class ContinuousModeService {
         try {
           await this.persist()
         } catch (error) {
-          if (origin === 'auto') this.records.delete(sessionId)
+          if (this.records.get(sessionId) === rec) this.records.delete(sessionId)
           throw new HttpError(500, `could not persist continuous mode: ${errorText(error)}`)
         }
       }
@@ -2084,6 +2127,7 @@ export class ContinuousModeService {
       // Restore the user's own reasoning setting immediately; do not leave it
       // raised if a native pause or state write below takes time.
       this.stopRecord(agent, sessionId, origin === 'auto' ? 'auto-disabled' : 'disabled')
+      this.pauseManagedGoal(agent, rec)
       changed = true
     }
     if (changed) {
@@ -2096,7 +2140,7 @@ export class ContinuousModeService {
         await this.queueTeamRestore(agent, sessionId)
         try {
           const goal = this.goals.get(agent)
-          if (goal && rec.goalId !== undefined && goal.id === rec.goalId && goal.phase === 'active') {
+          if (!this.records.has(sessionId) && goal && rec.goalId !== undefined && goal.id === rec.goalId && goal.phase === 'active') {
             await this.goals.pause(agent, { id: goal.id, revision: goal.revision })
           }
         } catch (error) {
@@ -2168,6 +2212,8 @@ export class ContinuousModeService {
     for (const sessionId of [...this.reviewRuns.keys()]) this.cancelReview(sessionId)
     for (const timer of this.retryTimers.values()) clearTimeout(timer)
     this.retryTimers.clear()
+    for (const timer of this.wakeTimers.values()) clearTimeout(timer)
+    this.wakeTimers.clear()
     for (const off of this.offFns.splice(0)) {
       try {
         if (typeof off === 'function') off()

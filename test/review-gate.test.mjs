@@ -178,6 +178,10 @@ function makeHarness() {
     },
   }
   const tools = {
+    guard(handler) {
+      this.check = handler
+      return () => { delete this.check }
+    },
     register(tool) {
       registeredTools.push(tool)
       return () => {
@@ -311,6 +315,10 @@ function attachReviewFactory(h) {
       await options.setup({
         get() { return undefined },
         tools: {
+          guard(guard) {
+            record.guard = guard
+            return () => {}
+          },
           restrict(filter) {
             restrictions.push(filter)
             return () => {}
@@ -614,4 +622,405 @@ test('status exposes structured independent review verdict, issues and evidence'
   assert.equal(state.lastStop.reason, 'verified-pass')
   assert.equal(state.review.outcome, 'pass')
   assert.equal(state.review.evidence.length, 1)
+})
+
+async function pendingReview(t) {
+  const h = await enabledWithGoal(t, () => {})
+  await h.goals.complete(h.agent)
+  await waitFor(() => h.reviewers[0]?.messages.length, { label: 'first review in progress' })
+  return h
+}
+
+test('plugin pause survives the native cancellation of a running turn', async (t) => {
+  const h = await enabledWithGoal(t, () => {})
+  h.agent.status = 'running'
+  await h.service.control('s1', 'pause')
+  h.endTurn(h.agent, 'aborted')
+  h.agent.status = 'idle'
+  h.emit('agent/status', { agent: h.agent, status: 'idle' })
+  await flush(h.service)
+  const state = await h.service.status('s1')
+  assert.equal(state.enabled, true)
+  assert.equal(state.paused, true)
+  assert.equal(h.goals.get(h.agent).phase, 'paused')
+})
+
+test('plugin pause survives restart without re-arming the goal until explicit resume', async (t) => {
+  const h = await enabledWithGoal(t, () => {}, { keepDir: true })
+  const goalId = h.goals.get(h.agent).id
+  await h.service.control('s1', 'pause')
+  h.service.dispose()
+  await flush(h.service)
+  const { service } = await makeService(t, { stateDir: h.stateDir }, h)
+  await flush(service)
+  assert.equal((await service.status('s1')).paused, true)
+  assert.equal(h.goals.get(h.agent).phase, 'paused')
+  await service.control('s1', 'resume')
+  assert.equal(h.goals.get(h.agent).id, goalId)
+  assert.equal(h.goals.get(h.agent).activation, 'armed')
+})
+
+test('pausing a review discards late PASS and resume starts a fresh review', async (t) => {
+  const h = await pendingReview(t)
+  const first = h.reviewers[0]
+  await h.service.control('s1', 'pause')
+  first.verdict(PASS)
+  await flush(h.service)
+  const paused = await h.service.status('s1')
+  assert.equal(paused.paused, true)
+  assert.equal(paused.reviewing, false)
+  assert.equal(first.disposed, true)
+  await h.service.control('s1', 'resume')
+  await waitFor(() => h.reviewers[1]?.messages.length, { label: 'new review after resume' })
+  assert.notEqual(h.reviewers[1].session, first.session)
+  h.reviewers[1].verdict(PASS)
+  await flush(h.service)
+  assert.equal((await h.service.status('s1')).lastStop?.reason, 'verified-pass')
+})
+
+for (const reason of ['goal-replaced', 'goal-removed']) {
+  test(`a late PASS cannot override ${reason} while the reviewer was reading`, async (t) => {
+    const h = await pendingReview(t)
+    if (reason === 'goal-replaced') {
+      await h.goals.create(h.agent, { objective: 'Different task', maxGoalRounds: 12 })
+    } else {
+      const { id, revision } = h.goals.get(h.agent)
+      h.goalsByAgent.delete(h.agent.id)
+      h.emit('goal/changed', { agent: h.agent, change: { operation: 'delete', ref: { id, revision } } })
+    }
+    h.reviewers[0].verdict(PASS)
+    await flush(h.service)
+    assert.equal((await h.service.status('s1')).lastStop?.reason, reason)
+    if (reason === 'goal-replaced') assert.equal(h.goals.get(h.agent).activation, 'armed')
+    else assert.equal(h.goals.get(h.agent), undefined)
+  })
+}
+
+test('a late PASS cannot verify another revision of the same goal', async (t) => {
+  const h = await pendingReview(t)
+  const { id, revision } = h.goals.get(h.agent)
+  await h.goals.edit(h.agent, { id, revision }, { objective: 'Updated acceptance criteria' })
+  h.reviewers[0].verdict(PASS)
+  await flush(h.service)
+  assert.notEqual((await h.service.status('s1')).lastStop?.reason, 'verified-pass')
+})
+
+test('the cumulative round budget pauses active rework instead of extending it', async (t) => {
+  const h = await enabledWithGoal(t, (reviewer) => reviewer.verdict({
+    verdict: 'revise', issues: ['Fix the export'], evidence: ['Export is empty'], summary: 'Missing output',
+  }), { maxTotalRounds: 5 })
+  const first = h.goals.get(h.agent)
+  first.roundsStarted = 2
+  await h.goals.complete(h.agent)
+  await waitFor(() => h.goals.get(h.agent)?.id !== first.id, { label: 'rework goal' })
+  await flush(h.service)
+  const rework = h.goals.get(h.agent)
+  rework.roundsStarted = 3
+  h.goals.disarm(h.agent)
+  await flush(h.service)
+  assert.equal((await h.service.status('s1')).lastStop?.reason, 'round-budget')
+  assert.equal(h.goals.get(h.agent).id, rework.id)
+  assert.equal(h.goals.get(h.agent).phase, 'paused')
+  assert.equal(h.reviewers.length, 1)
+})
+
+test('the wall clock budget pauses an active goal at idle before another work round', async (t) => {
+  const h = await enabledWithGoal(t, () => {}, { maxWallMinutes: 1 })
+  const goalId = h.goals.get(h.agent).id
+  h.service.records.get('s1').startedAt = Date.now() - 61_000
+  h.agent.status = 'idle'
+  h.emit('agent/status', { agent: h.agent, status: 'idle' })
+  await flush(h.service)
+  assert.equal((await h.service.status('s1')).lastStop?.reason, 'time-budget')
+  assert.equal(h.goals.get(h.agent).id, goalId)
+  assert.equal(h.goals.get(h.agent).phase, 'paused')
+  assert.equal(h.reviewers.length, 0)
+})
+
+test('feedback between completion and review cannot be accepted by the original PASS', async (t) => {
+  const h = await enabledWithGoal(t, (reviewer) => reviewer.verdict(PASS))
+  const goalId = h.goals.get(h.agent).id
+  await h.goals.complete(h.agent)
+  h.addHuman(h.agent, 'Keep the mobile layout accessible')
+  await flush(h.service)
+  assert.equal((await h.service.status('s1')).enabled, true)
+  assert.notEqual(h.goals.get(h.agent).id, goalId)
+  assert.equal(h.goals.get(h.agent).phase, 'active')
+})
+
+test('re-review keeps the original request and every human correction across the review boundary', async (t) => {
+  const h = await pendingReview(t)
+  const firstId = h.goals.get(h.agent).id
+  h.addHuman(h.agent, 'Support keyboard navigation')
+  h.addRound(h.agent, 'AUTOMATIC_ROUND_NOISE')
+  h.addHuman(h.agent, 'Keep mobile layout intact')
+  h.reviewers[0].verdict(PASS)
+  await waitFor(() => h.goals.get(h.agent)?.id !== firstId, { label: 'user feedback rework' })
+  await flush(h.service)
+  await h.goals.complete(h.agent)
+  await waitFor(() => h.reviewers[1]?.messages.length, { label: 'feedback re-review' })
+  const prompt = h.reviewers[1].messages[0].content[0].text
+  assert.match(prompt, /把整个项目认真做完并验证/)
+  assert.match(prompt, /Support keyboard navigation/)
+  assert.match(prompt, /Keep mobile layout intact/)
+  assert.doesNotMatch(prompt, /AUTOMATIC_ROUND_NOISE/)
+})
+
+test('a fresh re-review receives the specific previous finding to verify', async (t) => {
+  const h = await pendingReview(t)
+  const firstId = h.goals.get(h.agent).id
+  h.reviewers[0].verdict({
+    verdict: 'revise', summary: 'Regression', issues: ['CSV drops the last row'], evidence: ['export.csv has 9 of 10 rows'],
+  })
+  await waitFor(() => h.goals.get(h.agent)?.id !== firstId, { label: 'CSV rework' })
+  await flush(h.service)
+  await h.goals.complete(h.agent)
+  await waitFor(() => h.reviewers[1]?.messages.length, { label: 'CSV re-review' })
+  assert.match(h.reviewers[1].messages[0].content[0].text, /CSV drops the last row/)
+})
+
+test('work completion waits for the running executor to become idle before review', async (t) => {
+  const h = await enabledWithGoal(t, () => {})
+  h.agent.status = 'running'
+  await h.goals.complete(h.agent)
+  await flush(h.service)
+  assert.equal(h.reviewers.length, 0)
+  h.agent.session.events.push({
+    seq: h.agent.session.seq++, type: 'assistant/message', data: { message: { content: 'Final verification details' } },
+  })
+  h.endTurn(h.agent)
+  h.agent.status = 'idle'
+  h.emit('agent/status', { agent: h.agent, status: 'idle' })
+  await waitFor(() => h.reviewers[0]?.messages.length, { label: 'review after executor idle' })
+  assert.match(h.reviewers[0].messages[0].content[0].text, /Final verification details/)
+  assert.equal(h.reviewers.length, 1)
+})
+
+function recordTool(session, name, isError = false, args = {}) {
+  const callId = 'call-' + session.events.length
+  const push = (type, data) => session.events.push({ seq: session.seq == null ? session.events.length : session.seq++, type, data })
+  push('tool/call', { name, callId, arguments: args })
+  push('tool/result', { message: { role: 'tool', toolCallId: callId, isError, content: 'sample output' } })
+}
+
+test('workspace PASS requires an actual successful read in the fresh review, with scoped execution guard', async t => {
+  const h = await enabledWithGoal(t, (review, attempt) => {
+    if (attempt) recordTool(review.session, 'read', attempt === 1)
+    review.verdict(PASS)
+  })
+  recordTool(h.agent.session, 'write', false, { file_path: 'out.csv', content: 'SECRET_SAMPLE' })
+  recordTool(h.agent.session, 'apply_patch', false, JSON.stringify({ input: '*** Update File: export.js\n+SECRET_SAMPLE' }))
+  recordTool(h.agent.session, 'edit', true, { file_path: 'absent.txt' })
+  await h.goals.complete(h.agent)
+  await waitFor(() => !h.service.records.has('s1'))
+  assert.equal(h.reviewers.length, 3)
+  const prompt = h.reviewers[0].messages[0].content[0].text
+  assert.match(prompt, /out\.csv.*export\.js/)
+  assert.doesNotMatch(prompt, /SECRET_SAMPLE|absent\.txt/)
+  assert.equal((await h.service.status('s1')).lastStop.reason, 'verified-pass')
+  const { guard } = h.reviewers[0]
+  assert.equal(guard({ name: 'read_image' }), undefined)
+  for (const name of ['run_code', 'terminal_send', 'continuous_mode_rest', 'custom_mutation']) {
+    assert.ok(guard({ name }))
+  }
+})
+
+test('malformed or contradictory verdicts cannot justify a pass or automatic changes', async t => {
+  const invalid = [
+    { ...PASS, issues: 'still broken' },
+    { ...PASS, issues: [{}] },
+    { ...PASS, verdict: 'revise', issues: ['change this'], evidence: [] },
+  ]
+  const h = await enabledWithGoal(t, (review, i) => review.verdict(invalid[i]))
+  await h.goals.complete(h.agent)
+  await waitFor(() => !h.service.records.has('s1'))
+  assert.equal((await h.service.status('s1')).lastStop.reason, 'review-unavailable')
+  assert.equal(h.goals.get(h.agent).id, 'goal-1')
+})
+
+test('early completion prompts an in-turn verification once per unverified edit', async t => {
+  const h = await enabledWithGoal(t, () => {})
+  const complete = () => h.ctx.tools.check({
+    name: 'update_goal', agent: h.agent, arguments: { action: 'complete', goal_id: 'goal-1' },
+  })
+  recordTool(h.agent.session, 'read')
+  recordTool(h.agent.session, 'edit')
+  recordTool(h.agent.session, 'read', true)
+  assert.match(complete(), /Verify/)
+  assert.equal(complete(), undefined)
+  recordTool(h.agent.session, 'apply_patch')
+  assert.match(complete(), /Verify/)
+  recordTool(h.agent.session, 'edit')
+  recordTool(h.agent.session, 'read_image')
+  assert.equal(complete(), undefined)
+})
+
+test('repeated findings carry evidence, change strategy and stop without inventing success', async t => {
+  const h = await enabledWithGoal(t, (review, i) => review.verdict({
+    verdict: 'revise', summary: 'Attempt ' + i, issues: ['Trailing row is absent'], evidence: ['Output has 9 rows'],
+  }))
+  for (let n = 0; n < 3; n++) {
+    const id = h.goals.get(h.agent).id
+    await h.goals.complete(h.agent)
+    await waitFor(() => h.goals.get(h.agent).id !== id || !h.service.records.has('s1'))
+    if (n < 2) assert.match(h.goals.get(h.agent).objective, /Output has 9 rows/)
+    if (n === 1) assert.match(h.goals.get(h.agent).objective, /换用不同/)
+  }
+  assert.equal((await h.service.status('s1')).lastStop.reason, 'stalled')
+  assert.equal(h.reviewers.length, 3)
+  const state = await readFile(join(h.stateDir, 'state.json'), 'utf8')
+  assert.doesNotMatch(state, /Output has|Trailing row|把整个项目/)
+})
+
+test('three identical automatic replies with no action pause the native goal', async t => {
+  const h = await enabledWithGoal(t, () => {})
+  const session = h.agent.session
+  for (let round = 1; round <= 3; round++) {
+    const event = { seq: session.seq++, type: 'user/message', data: { source: { kind: 'goal', goalId: 'goal-1', round } } }
+    session.events.push(event)
+    h.emit('session/event', session, event)
+    session.events.push({ seq: session.seq++, type: 'assistant/message', data: { message: { content: 'I will continue.' } } })
+    h.endTurn(h.agent)
+    await flush(h.service)
+    if (round === 2) assert.match(h.promptSections[0].text({ agent: h.agent }), /Change approach/)
+  }
+  assert.equal((await h.service.status('s1')).lastStop.reason, 'stalled')
+  assert.equal(h.goals.get(h.agent).phase, 'paused')
+})
+
+async function startRest(h, seconds = 10) {
+  const tool = h.registeredTools.find(tool => tool.name === 'continuous_mode_rest')
+  let concluded = false
+  const result = await tool.execute({ seconds, condition: 'Check private build marker then stop' }, {
+    agent: h.agent, concludeTurn() { concluded = true },
+  })
+  assert.equal(concluded, true)
+  return result.wakeAt
+}
+
+test('rest disarms without cancellation, survives reload and wakes once on the deadline', async t => {
+  const h = await enabledWithGoal(t, () => {}, { keepDir: true })
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  const wakeAt = await startRest(h)
+  h.endTurn(h.agent)
+  h.emit('agent/status', { agent: h.agent, status: 'idle' })
+  await flush(h.service)
+  assert.equal(h.goals.get(h.agent).activation, 'disarmed')
+  assert.equal(h.goals.get(h.agent).phase, 'active')
+  h.service.dispose()
+  const saved = await readFile(join(h.stateDir, 'state.json'), 'utf8')
+  assert.doesNotMatch(saved, /private build marker/)
+  const { service } = await makeService(t, { stateDir: h.stateDir }, h)
+  await flush(service)
+  assert.equal((await service.status('s1')).restingUntil, wakeAt)
+  t.mock.timers.tick(9999)
+  assert.equal(h.goals.get(h.agent).activation, 'disarmed')
+  t.mock.timers.tick(1)
+  await flush(service)
+  assert.equal(h.goals.get(h.agent).activation, 'armed')
+  assert.equal(h.goals.get(h.agent).id, 'goal-1')
+  assert.equal((await service.status('s1')).restingUntil, null)
+})
+
+test('user steering wakes early, manual pause wins over rest, and budget and scope are enforced', async t => {
+  const h = await enabledWithGoal(t, () => {}, { maxWallMinutes: 1 })
+  await assert.rejects(startRest(h, 65), /remaining budget/)
+  await assert.rejects(startRest(h, 1), /delay/)
+  h.agent.session.header.origin = 'subagent'
+  await assert.rejects(startRest(h), /root Persistent/)
+  delete h.agent.session.header.origin
+  await startRest(h)
+  h.addHuman(h.agent, 'Check immediately')
+  await flush(h.service)
+  assert.equal(h.goals.get(h.agent).activation, 'armed')
+  assert.equal((await h.service.status('s1')).restingUntil, null)
+  await startRest(h)
+  await h.service.control('s1', 'pause')
+  h.addHuman(h.agent, 'What is the status?')
+  await flush(h.service)
+  assert.equal(h.goals.get(h.agent).phase, 'paused')
+  assert.equal(h.service.wakeTimers.size, 0)
+  await assert.rejects(h.service.enableAutomatically(h.agent, 'Create a new work target'), /paused/)
+  await h.service.control('s1', 'resume')
+  assert.equal(h.goals.get(h.agent).activation, 'armed')
+})
+
+test('pausing an in-flight rework creation leaves the new goal paused until resume', async t => {
+  const h = await pendingReview(t)
+  const create = h.goals.create
+  let release
+  h.goals.create = (...args) => new Promise(resolve => { release = () => resolve(create(...args)) })
+  h.reviewers[0].verdict({ ...PASS, verdict: 'revise', issues: ['Need a regression check'] })
+  await waitFor(() => release)
+  await h.service.control('s1', 'pause')
+  release()
+  await flush(h.service)
+  assert.equal(h.goals.get(h.agent).id, 'goal-2')
+  assert.equal(h.goals.get(h.agent).phase, 'paused')
+  await h.service.control('s1', 'resume')
+  assert.equal(h.goals.get(h.agent).activation, 'armed')
+})
+
+test('manual OFF disarms promptly and only explicit ON can resume the same paused goal', async t => {
+  const h = await enabledWithGoal(t, () => {})
+  const id = h.goals.get(h.agent).id
+  await h.service.setEnabled('s1', false)
+  assert.equal(h.goals.get(h.agent).phase, 'paused')
+  await assert.rejects(h.service.enableAutomatically(h.agent, 'Try to override the user'), /manually/)
+  const active = await h.service.setEnabled('s1', true)
+  assert.equal(active.enabled, true)
+  assert.equal(active.goal.id, id)
+  assert.equal(active.goal.activation, 'armed')
+})
+
+test('a completed final budgeted round can pass review but cannot start more work', async t => {
+  const h = await enabledWithGoal(t, reviewer => reviewer.verdict({
+    ...PASS, verdict: 'revise', issues: ['Needs another round'],
+  }), { maxTotalRounds: 1 })
+  h.goals.get(h.agent).roundsStarted = 1
+  await h.goals.complete(h.agent)
+  await waitFor(() => !h.service.records.has('s1'))
+  assert.equal(h.reviewers.length, 1)
+  assert.equal(h.goals.get(h.agent).id, 'goal-1')
+  assert.equal((await h.service.status('s1')).lastStop.reason, 'round-budget')
+})
+
+test('a factory that skips the setup callback cannot run an unrestricted reviewer', async t => {
+  const h = await enabledWithGoal(t, () => {}, { maxReviewFailures: 1 })
+  let ran = false
+  let disposed = false
+  h.agents.create = () => ({
+    agent: { session: { events: [] }, followup() { ran = true } },
+    dispose() { disposed = true },
+  })
+  await h.goals.complete(h.agent)
+  await waitFor(() => !h.service.records.has('s1'))
+  assert.equal((await h.service.status('s1')).lastStop.reason, 'review-unavailable')
+  assert.equal(ran, false)
+  assert.equal(disposed, true)
+})
+
+test('agent replacement on the same session cancels the old review and checks again', async t => {
+  const h = await pendingReview(t)
+  h.agents.map.delete('s1')
+  h.emit('agent/disposed', { agent: h.agent })
+  const next = h.addAgent('s1')
+  next.session = h.agent.session
+  await waitFor(() => h.reviewers[1]?.messages.length)
+  assert.equal(h.reviewers[0].disposed, true)
+  h.reviewers[0].verdict(PASS)
+  await flush(h.service)
+  assert.equal((await h.service.status('s1')).reviewing, true)
+  h.reviewers[1].verdict(PASS)
+  await waitFor(() => !h.service.records.has('s1'))
+  assert.equal((await h.service.status('s1')).lastStop.reason, 'verified-pass')
+})
+
+test('program-only presets are rejected before enabling a mode that cannot inspect artifacts', async t => {
+  const h = await makeReviewService(t, () => {})
+  h.addAgent('s1')
+  h.ctx.tools.getAll = () => [{ name: 'run_code' }]
+  await assert.rejects(h.service.setEnabled('s1', true), /run_code/)
+  assert.equal(h.teamCalls.length, 0)
+  assert.equal(h.service.records.size, 0)
 })

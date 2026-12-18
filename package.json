@@ -1,9 +1,15 @@
 {
   "name": "dsh-continuous-mode",
-  "version": "1.12.0",
-  "description": "GPT-style persistent quality mode for DeepSeek Harness: a unified reasoning-strength slider (including explicit Off), infinity button and draggable promo-film-quality starfield crystal tube rendered on Canvas, manual-only by default with an opt-in AI activation setting, AI-authored goals, deeper reasoning effort, native Agent Teams collaboration, and evidence-driven review-and-refinement with silent advisory verification notes.",
+  "version": "1.13.0",
+  "description": "Persistent quality mode for DeepSeek Harness with native goals, timed waits, steering, verification and independent read-only review.",
   "type": "module",
   "license": "MIT",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "dsh-shared": "0.2.0"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/KaFuuChino2006/dsh-continuous-mode.git"
@@ -19,6 +25,7 @@
   },
   "files": [
     "index.js",
+    "evidence.js",
     "client.js",
     "cordis.patch.yml",
     "README.md",
