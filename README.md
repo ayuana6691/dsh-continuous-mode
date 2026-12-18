@@ -20,13 +20,13 @@ DeepSeek Harness 的持续打磨插件。打开模型菜单中的 `∞`，让 AI
 
 在本仓库执行 `npm pack` 可构建本地版。用兼容目标桌面配置的 DSH CLI 执行 `dsh plugin --profile desktop add ./dsh-continuous-mode-1.13.0.tgz` 后重启。已在桌面版 `0.3.0-rc.4` 的原生 Goal、工具和会话服务上做过离线联调，使用模拟模型输出。
 
-以下命令安装 GitHub 上的版本。
+本项目基于 [KaFuuChino2006 的原项目](https://github.com/KaFuuChino2006/dsh-continuous-mode) 开发。以下命令安装本仓库版本。
 
 ```sh
-dsh plugin add github:KaFuuChino2006/dsh-continuous-mode
+dsh plugin add github:ayuana6691/dsh-continuous-mode
 ```
 
-也可以从 [GitHub Releases](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases) 下载带版本号的 `dsh-continuous-mode-<版本>.tgz`，例如 [v1.12.0](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases/download/v1.12.0/dsh-continuous-mode-1.12.0.tgz)。安装后刷新或重新打开 DSH 桌面端，在输入框的模型菜单中使用；插件设置位于 **设置 → 插件 → dsh-continuous-mode**。
+也可以从 [GitHub Releases](https://github.com/ayuana6691/dsh-continuous-mode/releases) 下载带版本号的 `dsh-continuous-mode-<版本>.tgz`，例如 [v1.13.0](https://github.com/ayuana6691/dsh-continuous-mode/releases/download/v1.13.0/dsh-continuous-mode-1.13.0.tgz)。安装后刷新或重新打开 DSH 桌面端，在输入框的模型菜单中使用；插件设置位于 **设置 → 插件 → dsh-continuous-mode**。
 
 ## 更新
 
@@ -38,14 +38,13 @@ dsh plugin --profile desktop update dsh-continuous-mode
 
 Web / CLI 用户把 `desktop` 换成实际使用的 profile 名称，例如 `web`。更新完成后完全退出并重新打开 DSH（Web / CLI 重启对应的 `dsh web` 进程）。持续打磨只需要主插件。配套可靠性补丁 `dsh-task-reliability-<版本>.tgz` 单独打包和更新。
 
-如果 GitHub 源的旧版本没有随 `update` 前进，可以先卸载再重新安装：
+如果之前从上游仓库安装，直接添加本仓库的同名插件即可切换更新源。
 
 ```sh
-dsh plugin --profile desktop remove dsh-continuous-mode
-dsh plugin --profile desktop add github:KaFuuChino2006/dsh-continuous-mode
+dsh plugin --profile desktop add github:ayuana6691/dsh-continuous-mode
 ```
 
-也可以在 [Releases](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases) 下载指定版本的 `dsh-continuous-mode-<版本>.tgz` 后，用 `dsh plugin --profile desktop add <本地 tgz 路径或下载地址>` 安装。
+也可以在 [Releases](https://github.com/ayuana6691/dsh-continuous-mode/releases) 下载指定版本的 `dsh-continuous-mode-<版本>.tgz` 后，用 `dsh plugin --profile desktop add <本地 tgz 路径或下载地址>` 安装。
 
 ## 界面与操作
 
@@ -127,7 +126,7 @@ npm pack
 **English** · Persistent quality mode for DeepSeek Harness. Use ∞ to start a native goal, steer it as work progresses, or let it rest between scheduled checks. The plugin can remind the agent to verify recent edits, monitor repetition and budgets, and require fresh, read-only review of workspace artifacts before accepting a result. Each revision carries findings and evidence into a new goal. Manual pause survives reload. Model capacity, tool access and session storage depend on DSH.
 
 ```sh
-dsh plugin add github:KaFuuChino2006/dsh-continuous-mode
+dsh plugin add github:ayuana6691/dsh-continuous-mode
 ```
 
-Prebuilt tarball: [latest release](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases/latest/download/dsh-continuous-mode.tgz). License: MIT.
+Prebuilt tarball: [latest release](https://github.com/ayuana6691/dsh-continuous-mode/releases/latest). License: MIT.

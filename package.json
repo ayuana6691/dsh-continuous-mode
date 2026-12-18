@@ -12,11 +12,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/KaFuuChino2006/dsh-continuous-mode.git"
+    "url": "https://github.com/ayuana6691/dsh-continuous-mode.git"
   },
-  "homepage": "https://github.com/KaFuuChino2006/dsh-continuous-mode#readme",
+  "homepage": "https://github.com/ayuana6691/dsh-continuous-mode#readme",
   "bugs": {
-    "url": "https://github.com/KaFuuChino2006/dsh-continuous-mode/issues"
+    "url": "https://github.com/ayuana6691/dsh-continuous-mode/issues"
   },
   "exports": {
     ".": "./index.js",
